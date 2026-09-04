@@ -205,7 +205,11 @@ class NeonDatabaseTokenVerifier:
             return VerificationResult(True, principal=principal, database=db)
 
         except Exception as exc:
-            log.error("neon_token_verification_failed", error=str(exc))
+            log.error(
+                "neon_token_verification_failed",
+                error=str(exc) or repr(exc),
+                exc_type=type(exc).__name__,
+            )
             return VerificationResult(False, reason="verification_service_error")
 
     async def _update_last_used(self, token_id: Any) -> None:
