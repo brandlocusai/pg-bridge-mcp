@@ -87,6 +87,7 @@ class AppContext:
 # Context variables bound per-request in the ASGI middleware pipeline
 current_principal: ContextVar[Principal | None] = ContextVar("current_principal", default=None)
 current_database: ContextVar[Database | None] = ContextVar("current_database", default=None)
+current_client_ip: ContextVar[str | None] = ContextVar("current_client_ip", default=None)
 
 
 def resolve_database(app: AppContext) -> Database:

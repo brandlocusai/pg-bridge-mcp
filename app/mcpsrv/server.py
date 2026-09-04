@@ -42,6 +42,7 @@ from app.lifecycle import AppState
 from app.mcpsrv.auth import BearerAuthMiddleware, NeonDatabaseTokenVerifier, StaticSecretVerifier
 from app.mcpsrv.errors import ErrorTranslator
 from app.mcpsrv.middleware import build_concurrency_limiter, build_request_logger
+from app.observability.audit import PlatformAuditLogger
 from app.observability.redact import Redactor
 from app.tools import crud, database, diagnostics, query, schema
 from app.version import VERSION
@@ -132,6 +133,7 @@ def create_mcp_server(
     *,
     db_factory: Callable[[], object] | None = None,
     db_manager: MultiTenantDatabaseManager | None = None,
+    audit_logger: PlatformAuditLogger | None = None,
 ) -> MCPServer:
     """Build the MCP server: lifespan, middleware, and the enabled tools.
 
@@ -142,6 +144,7 @@ def create_mcp_server(
         db_factory: Test seam. When given, called instead of ``Database.create`` so a
             fake database can be injected without a live PostgreSQL.
         db_manager: Optional multi-tenant pool manager for Brandlocus multi-connection routing.
+        audit_logger: Optional audit logger for persisting telemetry to Neon.
     """
     capabilities = enabled_capabilities(settings)
     deps = ToolDeps.from_settings(settings, capabilities)
@@ -159,6 +162,9 @@ def create_mcp_server(
             db = db_factory()
         else:
             db = await Database.create(settings)
+
+        if audit_logger is not None:
+            await audit_logger.start()
 
         state.mark_ready(db)  # type: ignore[arg-type]
         log.info(
@@ -180,6 +186,8 @@ def create_mcp_server(
                 await close(timeout=settings.shutdown_grace_seconds)
             if db_manager is not None:
                 await db_manager.close_all(shutdown_timeout=settings.shutdown_grace_seconds)
+            if audit_logger is not None:
+                await audit_logger.close(timeout=settings.shutdown_grace_seconds)
             log.info("server_stopped")
 
     mcp = MCPServer(
@@ -191,7 +199,7 @@ def create_mcp_server(
         # Outermost first. Logging wraps the limiter so a rejected request is still
         # recorded with its timing and outcome.
         middleware=[
-            build_request_logger(log_sql=settings.log_sql),
+            build_request_logger(log_sql=settings.log_sql, audit_logger=audit_logger),
             build_concurrency_limiter(settings.max_concurrent_requests),
         ],
     )
@@ -277,7 +285,17 @@ def build_app(
     else:
         verifier = StaticSecretVerifier(settings.secrets)
 
-    mcp = create_mcp_server(settings, app_state, db_factory=db_factory, db_manager=db_manager)
+    audit_logger: PlatformAuditLogger | None = None
+    if platform_url:
+        audit_logger = PlatformAuditLogger(platform_url)
+
+    mcp = create_mcp_server(
+        settings,
+        app_state,
+        db_factory=db_factory,
+        db_manager=db_manager,
+        audit_logger=audit_logger,
+    )
 
     app = mcp.streamable_http_app(
         streamable_http_path=settings.mcp_path,

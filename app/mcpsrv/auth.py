@@ -19,7 +19,7 @@ import asyncpg
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.config.logging import get_logger
-from app.context import Principal, current_database, current_principal
+from app.context import Principal, current_client_ip, current_database, current_principal
 from app.db.manager import MultiTenantDatabaseManager
 from app.db.pool import Database
 from app.security.crypto import decrypt_dsn
@@ -272,13 +272,16 @@ class BearerAuthMiddleware:
         }
 
         # Bind context variables for this request task
+        client_ip = _extract_client_ip(scope)
         tok_p = current_principal.set(result.principal)
         tok_d = current_database.set(result.database)
+        tok_ip = current_client_ip.set(client_ip)
         try:
             await self.app(scope, receive, send)
         finally:
             current_principal.reset(tok_p)
             current_database.reset(tok_d)
+            current_client_ip.reset(tok_ip)
 
     def _is_protected(self, scope: Scope) -> bool:
         root_path = scope.get("root_path", "") or ""
@@ -324,3 +327,22 @@ def _extract_bearer(scope: Scope) -> tuple[str | None, str | None]:
                 return None, "empty_bearer_token"
             return token, None
     return None, "missing_authorization_header"
+
+
+def _extract_client_ip(scope: Scope) -> str | None:
+    for header, value in scope.get("headers", []):
+        if header.lower() == b"x-forwarded-for":
+            try:
+                return value.decode("utf-8").split(",")[0].strip()
+            except Exception:
+                pass
+        if header.lower() == b"x-real-ip":
+            try:
+                return value.decode("utf-8").strip()
+            except Exception:
+                pass
+    client = scope.get("client")
+    if client and isinstance(client, (list, tuple)) and len(client) > 0:
+        return str(client[0])
+    return None
+
