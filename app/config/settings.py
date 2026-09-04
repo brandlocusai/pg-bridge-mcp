@@ -154,6 +154,11 @@ class Settings(BaseSettings):
             platform_url = data.get("platform_database_url") or data.get("PLATFORM_DATABASE_URL")
             if not db_url and platform_url:
                 data["database_url"] = platform_url
+
+            target_url = str(data.get("database_url") or "")
+            if "-pooler" in target_url or ":6543" in target_url:
+                if "pgbouncer_transaction_mode" not in data and "PGBOUNCER_TRANSACTION_MODE" not in data:
+                    data["pgbouncer_transaction_mode"] = True
         return data
 
     @field_validator("database_url")

@@ -298,9 +298,11 @@ class Database:
             return True
         try:
             async with read_pool.acquire() as conn, conn.transaction():
-                # A hardcoded probe statement, never user input. Deliberately a TEMP
-                # table so a server that *does* allow the write leaves nothing behind.
-                await conn.execute("CREATE TEMP TABLE _postgres_mcp_guard_probe (x int)")
+                try:
+                    await conn.execute("CREATE TEMP TABLE _postgres_mcp_guard_probe (x int)")
+                finally:
+                    with contextlib.suppress(Exception):
+                        await conn.execute("DROP TABLE IF EXISTS _postgres_mcp_guard_probe")
         except asyncpg.PostgresError as exc:
             sqlstate = getattr(exc, "sqlstate", None)
             if sqlstate in (SQLSTATE_READ_ONLY, SQLSTATE_INSUFFICIENT_PRIVILEGE):
