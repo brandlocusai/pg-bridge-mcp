@@ -80,8 +80,18 @@ class Database:
     would dominate the cost of a fast catalog query.
     """
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        dsn: str | None = None,
+        read_only: bool | None = None,
+        statement_timeout_ms: int | None = None,
+    ) -> None:
         self._settings = settings
+        self._custom_dsn = dsn
+        self._custom_read_only = read_only
+        self._custom_statement_timeout_ms = statement_timeout_ms
         self._read_pool: asyncpg.Pool | None = None
         self._write_pool: asyncpg.Pool | None = None
         self._read_only_verified = False
@@ -90,6 +100,25 @@ class Database:
         self._closing = False
 
     # --- lifecycle --------------------------------------------------------------------
+
+    @classmethod
+    async def create_for_dsn(
+        cls,
+        settings: Settings,
+        dsn: str,
+        *,
+        read_only: bool = True,
+        statement_timeout_ms: int | None = None,
+    ) -> Database:
+        """Build a Database pool instance for a dynamic DSN."""
+        db = cls(
+            settings,
+            dsn=dsn,
+            read_only=read_only,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+        await db._open()
+        return db
 
     @classmethod
     async def create(cls, settings: Settings) -> Database:
@@ -124,6 +153,11 @@ class Database:
         reached, and hand callers a pool that fails on every acquire.
         """
         settings = self._settings
+        is_read_only = (
+            self._custom_read_only
+            if self._custom_read_only is not None
+            else settings.read_only
+        )
         read_pool: asyncpg.Pool | None = None
         write_pool: asyncpg.Pool | None = None
 
@@ -131,7 +165,7 @@ class Database:
             read_pool = await self._create_pool("read")
             # With writes enabled the write pool is separate and *without* the read-only
             # startup parameter, so the two paths cannot be confused for one another.
-            if not settings.read_only:
+            if not is_read_only:
                 write_pool = await self._create_pool("write")
 
             verified = await self._verify_read_only_guard(read_pool)
@@ -149,15 +183,16 @@ class Database:
         self._connect_error = None
         log.info(
             "database_ready",
-            read_only=settings.read_only,
+            read_only=is_read_only,
             pools=("read", "write") if write_pool else ("read",),
             read_only_guard_verified=verified,
         )
 
     async def _create_pool(self, role: PoolRole) -> asyncpg.Pool:
         settings = self._settings
+        effective_dsn = self._custom_dsn or settings.database_url.get_secret_value()
         pool = await asyncpg.create_pool(
-            dsn=settings.database_url.get_secret_value(),
+            dsn=effective_dsn,
             min_size=settings.database_pool_min_size,
             max_size=settings.database_pool_max_size,
             # A connection is recycled after this many queries, which bounds the damage
@@ -188,9 +223,10 @@ class Database:
         still saturate CPU and fill the temp tablespace on someone's production database.
         """
         settings = self._settings
+        statement_timeout = self._custom_statement_timeout_ms or settings.statement_timeout_ms
         values = {
             "application_name": "postgres-mcp",
-            "statement_timeout": str(settings.statement_timeout_ms),
+            "statement_timeout": str(statement_timeout),
             "lock_timeout": str(settings.lock_timeout_ms),
             "idle_in_transaction_session_timeout": str(settings.idle_in_transaction_timeout_ms),
             "temp_file_limit": str(settings.temp_file_limit_kb),

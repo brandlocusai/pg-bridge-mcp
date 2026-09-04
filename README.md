@@ -1,31 +1,42 @@
-# postgres-mcp
+# Brandlocus PostgreSQL MCP Server
 
-A production-grade, self-hosted **PostgreSQL MCP server**. It gives AI agents a safe,
-structured way to explore and query an existing PostgreSQL database over the Model
-Context Protocol — with every safety property enforced server-side, so none of them
-depend on the model behaving well.
+A production-grade, self-hosted **PostgreSQL MCP server** supporting both **Brandlocus Multi-Tenant Mode** (dynamic per-developer database connection routing via the Next.js control plane) and **Standalone Mode** (single target database).
 
-Docker-first, configured entirely by environment variables, and designed to deploy to a
-Linux VPS through [Dockploy](https://dokploy.com) with no source changes.
+It gives AI agents a safe, structured way to explore and query PostgreSQL databases over the Model Context Protocol — with every safety property enforced server-side.
 
 ```
-MCP client  ──▶  bearer auth  ──▶  tool validation  ──▶  SQL policy (AST)
-                                                              │
-             structured result  ◀──  PostgreSQL  ◀──  read-only pool + timeouts
+MCP client (Claude/Cursor/Windsurf)
+         │  Bearer Token (bl_live_dev_...)
+         ▼
+┌────────────────────────────────────────────────────────┐
+│ postgre_mcp Data Plane                                │
+│ 1. Dynamic Token Verification (Neon DB + LRU Cache)    │
+│ 2. AES-256-GCM DSN Decryption                          │
+│ 3. Per-Request ContextVar DB Resolution                │
+│ 4. SQL Policy & AST Validation (sqlglot)               │
+│ 5. Dynamic AsyncPG Connection Pool (15m Idle Eviction) │
+└────────────────────────────────────────────────────────┘
+         │
+         ▼
+Target PostgreSQL Database(s) (Dynamic per developer)
 ```
 
-- **27 tools** for schema introspection, querying, query analysis, CRUD and diagnostics
-- **Read-only by default**, enforced in four independent layers
-- **Streamable HTTP** transport at `/mcp`, so any remote MCP client can connect
-- **Bearer-token auth**, with rotation support
-- Output bounded by rows **and** bytes, so an agent cannot exhaust memory or context
-- Structured JSON logging with secret redaction, health endpoints, graceful shutdown
+- **Dual Operating Modes**: Brandlocus Multi-Tenant (Next.js control plane + Neon) or Standalone (single DSN).
+- **27 tools** for schema introspection, querying, query analysis, CRUD, and diagnostics.
+- **Read-only by default**, enforced in four independent layers.
+- **Streamable HTTP** transport at `/mcp`, compatible with Claude Desktop, Cursor, Windsurf, VS Code / Cline.
+- **Dynamic & Bearer-token auth**: SHA-256 hashed developer tokens or static secrets.
+- **Output bounded** by rows **and** bytes, protecting LLM context windows.
+- Structured JSON logging with secret redaction, health endpoints, graceful shutdown.
+
+> 📖 **New here?** Check out the comprehensive **[Getting Started Guide](./STARTING_GUIDE.md)** for a complete walkthrough of initial setup, admin bootstrapping, developer logins, and AI client configuration.
 
 ---
 
 ## Table of contents
 
-- [Quick start (local)](#quick-start-local)
+- [Brandlocus Multi-Tenant Mode](#brandlocus-multi-tenant-mode)
+- [Quick start (local standalone)](#quick-start-local-standalone)
 - [Deploy with Dockploy](#deploy-with-dockploy)
 - [Connecting an MCP client](#connecting-an-mcp-client)
 - [The tools](#the-tools)
@@ -38,7 +49,39 @@ MCP client  ──▶  bearer auth  ──▶  tool validation  ──▶  SQL p
 
 ---
 
-## Quick start (local)
+## Brandlocus Multi-Tenant Mode
+
+When used as part of the **Brandlocus Postgre MCP Platform**, `postgre_mcp` acts as the high-performance data plane while `brandlocus-web` serves as the admin and developer control plane.
+
+### How it works:
+1. **Admin configures connections**: Admin logs into `brandlocus-web` (at `/admin`) and enters target PostgreSQL connection strings. They are encrypted with AES-256-GCM before saving in the Neon platform database.
+2. **Admin provisions developers**: Admin creates developer accounts and grants access to specific databases.
+3. **Developers generate tokens**: Developers log in (at `/sign-in`) and generate bearer tokens (`bl_live_dev_...`).
+4. **Data plane verifies & routes**: When an AI client sends a query to `postgre_mcp/mcp` with `Authorization: Bearer bl_live_dev_...`:
+   - `postgre_mcp` hashes the token with SHA-256 and queries the Neon platform database (`PLATFORM_DATABASE_URL`).
+   - Verifies token validity, expiry, and developer database permissions.
+   - Decrypts the target database DSN using `ENCRYPTION_MASTER_KEY`.
+   - Acquires or creates an asyncpg connection pool for that specific database using `MultiTenantDatabaseManager`.
+   - Pools idle for >15 minutes are automatically evicted to conserve server resources.
+
+### Environment variables for Brandlocus mode:
+```env
+# Neon platform database containing platform_profiles, database_connections, developer_tokens
+PLATFORM_DATABASE_URL=postgresql://user:password@ep-cool-project.us-east-1.aws.neon.tech/brandlocus_mcp?sslmode=require
+
+# 32-byte hex AES-256 master key (must match brandlocus-web ENCRYPTION_MASTER_KEY)
+ENCRYPTION_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+# Server binding
+MCP_HOST=0.0.0.0
+MCP_PORT=8000
+MCP_PATH=/mcp
+MCP_AUTH_ENABLED=true
+```
+
+---
+
+## Quick start (local standalone)
 
 You need Docker and an existing PostgreSQL database. PostgreSQL is **not** part of this
 stack — nothing here can affect your data directory.
@@ -447,12 +490,25 @@ coarse reason codes, never a host, role or raw database error.
 Everything is configured by environment variable and validated at startup. See
 [`.env.example`](.env.example) for the annotated version.
 
-### Required
+### Operational Mode Configuration
+
+The server runs in one of two modes depending on which variables are provided:
+
+#### Mode A: Brandlocus Multi-Tenant Platform Mode (Recommended)
 
 | Variable | Description |
 |---|---|
-| `DATABASE_URL` | libpq DSN. **Not** SQLAlchemy-style — drop any `+asyncpg` suffix. |
-| `MCP_SECRET` | Bearer token, min 32 chars. Comma-separate to rotate. |
+| `PLATFORM_DATABASE_URL` | Neon platform PostgreSQL DSN where user profiles, database connections, and tokens live. |
+| `ENCRYPTION_MASTER_KEY` | 32-byte hex string (64 chars) matching `brandlocus-web` for AES-256-GCM DSN decryption. |
+
+*In Brandlocus mode, clients authenticate using their developer bearer token (`bl_live_dev_...`). Target databases are dynamically resolved per request.*
+
+#### Mode B: Standalone Single-Database Mode
+
+| Variable | Description |
+|---|---|
+| `DATABASE_URL` | Target PostgreSQL libpq DSN. **Not** SQLAlchemy-style — drop any `+asyncpg` suffix. |
+| `MCP_SECRET` | Static bearer token, min 32 chars. Comma-separate to rotate. |
 
 ### Safety
 

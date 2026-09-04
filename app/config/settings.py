@@ -13,7 +13,7 @@ database blip into a container restart loop.
 from __future__ import annotations
 
 import enum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -68,8 +68,16 @@ class Settings(BaseSettings):
     # --- required ---------------------------------------------------------------------
 
     database_url: SecretStr = Field(
-        ...,
+        default=SecretStr(""),
         description="PostgreSQL DSN, e.g. postgresql://user:pass@host:5432/db",
+    )
+    platform_database_url: SecretStr = Field(
+        default=SecretStr(""),
+        description="Neon platform database DSN storing Brandlocus metadata.",
+    )
+    encryption_master_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Master key used to decrypt target database connection strings.",
     )
     mcp_secret: SecretStr = Field(
         default=SecretStr(""),
@@ -138,12 +146,22 @@ class Settings(BaseSettings):
 
     # --- validators -------------------------------------------------------------------
 
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_database_url_from_platform(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            db_url = data.get("database_url") or data.get("DATABASE_URL")
+            platform_url = data.get("platform_database_url") or data.get("PLATFORM_DATABASE_URL")
+            if not db_url and platform_url:
+                data["database_url"] = platform_url
+        return data
+
     @field_validator("database_url")
     @classmethod
     def _check_dsn(cls, value: SecretStr) -> SecretStr:
         dsn = value.get_secret_value().strip()
         if not dsn:
-            raise ValueError("DATABASE_URL must not be empty")
+            raise ValueError("DATABASE_URL or PLATFORM_DATABASE_URL must not be empty")
         # A SQLAlchemy-style DSN is the single most common paste error here, and asyncpg
         # rejects it with an opaque message, so name the fix explicitly.
         if "+" in dsn.split("://", 1)[0]:

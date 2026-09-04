@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -35,9 +36,10 @@ from app.api.health import make_liveness, make_readiness
 from app.config.logging import get_logger
 from app.config.settings import Capability, Settings, enabled_capabilities
 from app.context import AppContext, ToolDeps
+from app.db.manager import MultiTenantDatabaseManager
 from app.db.pool import Database
 from app.lifecycle import AppState
-from app.mcpsrv.auth import BearerAuthMiddleware, StaticSecretVerifier
+from app.mcpsrv.auth import BearerAuthMiddleware, NeonDatabaseTokenVerifier, StaticSecretVerifier
 from app.mcpsrv.errors import ErrorTranslator
 from app.mcpsrv.middleware import build_concurrency_limiter, build_request_logger
 from app.observability.redact import Redactor
@@ -125,7 +127,11 @@ def server_instructions(settings: Settings) -> str:
 
 
 def create_mcp_server(
-    settings: Settings, state: AppState, *, db_factory: Callable[[], object] | None = None
+    settings: Settings,
+    state: AppState,
+    *,
+    db_factory: Callable[[], object] | None = None,
+    db_manager: MultiTenantDatabaseManager | None = None,
 ) -> MCPServer:
     """Build the MCP server: lifespan, middleware, and the enabled tools.
 
@@ -135,6 +141,7 @@ def create_mcp_server(
             can see the pool.
         db_factory: Test seam. When given, called instead of ``Database.create`` so a
             fake database can be injected without a live PostgreSQL.
+        db_manager: Optional multi-tenant pool manager for Brandlocus multi-connection routing.
     """
     capabilities = enabled_capabilities(settings)
     deps = ToolDeps.from_settings(settings, capabilities)
@@ -162,7 +169,7 @@ def create_mcp_server(
             auth_enabled=settings.mcp_auth_enabled,
         )
         try:
-            yield AppContext(db=db, settings=settings, deps=deps)  # type: ignore[arg-type]
+            yield AppContext(db=db, settings=settings, deps=deps, db_manager=db_manager)  # type: ignore[arg-type]
         finally:
             # Readiness must go red before the pool closes, so a proxy stops routing
             # here while in-flight requests finish.
@@ -171,6 +178,8 @@ def create_mcp_server(
             close = getattr(db, "close", None)
             if close is not None:
                 await close(timeout=settings.shutdown_grace_seconds)
+            if db_manager is not None:
+                await db_manager.close_all(shutdown_timeout=settings.shutdown_grace_seconds)
             log.info("server_stopped")
 
     mcp = MCPServer(
@@ -250,7 +259,25 @@ def build_app(
     one process (which the tool-surface tests do) do not share readiness or pool state.
     """
     app_state = state if state is not None else AppState()
-    mcp = create_mcp_server(settings, app_state, db_factory=db_factory)
+
+    db_manager: MultiTenantDatabaseManager | None = None
+    platform_url = settings.platform_database_url.get_secret_value().strip()
+    master_key = settings.encryption_master_key.get_secret_value().strip()
+
+    if platform_url and master_key:
+        db_manager = MultiTenantDatabaseManager(settings)
+        static_verifier = StaticSecretVerifier(settings.secrets) if settings.secrets else None
+        verifier: Any = NeonDatabaseTokenVerifier(
+            platform_database_url=platform_url,
+            encryption_master_key=master_key,
+            db_manager=db_manager,
+            static_verifier=static_verifier,
+        )
+        log.info("brandlocus_multi_tenant_auth_configured")
+    else:
+        verifier = StaticSecretVerifier(settings.secrets)
+
+    mcp = create_mcp_server(settings, app_state, db_factory=db_factory, db_manager=db_manager)
 
     app = mcp.streamable_http_app(
         streamable_http_path=settings.mcp_path,
@@ -264,7 +291,7 @@ def build_app(
     if settings.mcp_auth_enabled:
         app.add_middleware(
             BearerAuthMiddleware,
-            verifier=StaticSecretVerifier(settings.secrets),
+            verifier=verifier,
             protected_path=settings.mcp_path,
             enabled=True,
         )

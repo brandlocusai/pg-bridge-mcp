@@ -1,30 +1,28 @@
 """Bearer-token authentication for the MCP endpoint (L6).
 
-Written as raw ASGI middleware rather than Starlette's ``BaseHTTPMiddleware``, for two
-reasons that matter here: ``BaseHTTPMiddleware`` wraps the response in a task group,
-which interferes with the long-lived SSE stream that streamable HTTP uses, and it does
-not let us reject a request *before* the body is read.
-
-We do not use the SDK's ``TokenVerifier``/``AuthSettings`` path. That path is an OAuth 2.1
-resource-server implementation: ``AuthSettings`` requires ``issuer_url`` and
-``resource_server_url``, it mounts protected-resource metadata endpoints, and a 401 from
-it tells clients to go discover an authorization server. With a shared static secret there
-is no authorization server to discover, so clients would chase a dead end. A plain bearer
-check is the honest implementation of a shared secret.
-
-:class:`SecretVerifier` is the seam for changing that later — an OAuth or per-tenant
-implementation slots in without touching the middleware.
+Supports:
+1. Brandlocus Multi-Tenant dynamic developer tokens verified against Neon DB.
+2. Static secret fallback (for standalone deployments or admin service tokens).
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import hmac
-from typing import Protocol
+import inspect
+import time
+from datetime import UTC, datetime
+from typing import Any, Protocol
 
+import asyncpg
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.config.logging import get_logger
-from app.observability.redact import fingerprint
+from app.context import Principal, current_database, current_principal
+from app.db.manager import MultiTenantDatabaseManager
+from app.db.pool import Database
+from app.security.crypto import decrypt_dsn
 
 log = get_logger(__name__)
 
@@ -37,35 +35,32 @@ _UNAUTHORIZED_BODY = (
 class VerificationResult:
     """Outcome of a credential check."""
 
-    __slots__ = ("ok", "reason", "secret_index")
+    __slots__ = ("database", "ok", "principal", "reason", "secret_index")
 
-    def __init__(self, ok: bool, *, secret_index: int | None = None, reason: str = "") -> None:
+    def __init__(
+        self,
+        ok: bool,
+        *,
+        secret_index: int | None = None,
+        principal: Principal | None = None,
+        database: Database | None = None,
+        reason: str = "",
+    ) -> None:
         self.ok = ok
         self.secret_index = secret_index
+        self.principal = principal
+        self.database = database
         self.reason = reason
 
 
 class SecretVerifier(Protocol):
-    """Checks a presented bearer token.
+    """Checks a presented bearer token."""
 
-    The extension point for OAuth introspection, JWT validation, or per-tenant tokens.
-    An implementation returning a ``secret_index`` (or, later, a tenant id) is how the
-    request's principal gets established.
-    """
-
-    def verify(self, token: str) -> VerificationResult: ...
+    async def verify(self, token: str) -> VerificationResult: ...
 
 
 class StaticSecretVerifier:
-    """Compares against one or more configured secrets in constant time.
-
-    Multiple secrets are accepted so a rotation is a two-step deploy — add the new
-    secret, move clients over, remove the old one — rather than a synchronised cutover.
-
-    ``hmac.compare_digest`` is used rather than ``==`` so that comparison time does not
-    depend on how many leading characters matched. The practical risk over a network is
-    low, but the correct primitive costs nothing.
-    """
+    """Compares against one or more configured secrets in constant time."""
 
     def __init__(self, secrets: tuple[str, ...]) -> None:
         self._secrets = tuple(s.encode("utf-8") for s in secrets)
@@ -76,8 +71,6 @@ class StaticSecretVerifier:
 
         presented = token.encode("utf-8")
         matched: int | None = None
-        # Every secret is checked even after a match, so the work done does not reveal
-        # which secret matched or how many were tried.
         for index, secret in enumerate(self._secrets):
             if hmac.compare_digest(presented, secret) and matched is None:
                 matched = index
@@ -87,20 +80,156 @@ class StaticSecretVerifier:
         return VerificationResult(True, secret_index=matched)
 
 
-class BearerAuthMiddleware:
-    """Guards the MCP path; leaves every other route alone.
+class _CachedToken:
+    def __init__(self, principal: Principal, db: Database, timestamp: float) -> None:
+        self.principal = principal
+        self.db = db
+        self.timestamp = timestamp
 
-    Scoped to one exact path rather than a prefix match so it cannot accidentally start
-    protecting (or stop protecting) a route added later. ``/health`` is deliberately
-    outside it: the SDK does not authenticate ``custom_route`` handlers, and a container
-    orchestrator cannot present a bearer token anyway.
-    """
+
+class NeonDatabaseTokenVerifier:
+    """Dynamic developer token verifier backed by Neon Postgres metadata."""
+
+    def __init__(
+        self,
+        platform_database_url: str,
+        encryption_master_key: str,
+        db_manager: MultiTenantDatabaseManager,
+        static_verifier: StaticSecretVerifier | None = None,
+        cache_ttl_seconds: float = 60.0,
+    ) -> None:
+        self._platform_url = platform_database_url
+        self._encryption_key = encryption_master_key
+        self._db_manager = db_manager
+        self._static_verifier = static_verifier
+        self._cache_ttl = cache_ttl_seconds
+        self._cache: dict[str, _CachedToken] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._lock = asyncio.Lock()
+
+    async def verify(self, token: str) -> VerificationResult:
+        # Check static secret fallback first
+        if self._static_verifier:
+            static_res = self._static_verifier.verify(token)
+            if static_res.ok:
+                return static_res
+
+        token_hash = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
+        now = time.monotonic()
+
+        # Check in-memory cache
+        async with self._lock:
+            cached = self._cache.get(token_hash)
+            if cached and (now - cached.timestamp < self._cache_ttl):
+                return VerificationResult(
+                    True,
+                    principal=cached.principal,
+                    database=cached.db,
+                )
+
+        # Connect to Neon platform DB and lookup developer token + connection
+        try:
+            conn = await asyncpg.connect(self._platform_url, timeout=10.0)
+            try:
+                row = await conn.fetchrow(
+                    """
+                    SELECT 
+                      t.id as token_id, t.user_id, t.connection_id, t.is_revoked, t.expires_at,
+                      t.read_only_override, t.allowed_schemas_override,
+                      c.slug as connection_slug, c.name as connection_name, c.encrypted_dsn,
+                      c.read_only as conn_read_only, c.allowed_schemas as conn_allowed_schemas,
+                      c.statement_timeout_ms, c.max_result_rows, c.max_result_bytes,
+                      c.is_active as conn_active
+                    FROM public.developer_tokens t
+                    JOIN public.database_connections c ON c.id = t.connection_id
+                    WHERE t.token_hash = $1
+                    LIMIT 1
+                    """,
+                    token_hash,
+                )
+
+                if row is None:
+                    return VerificationResult(False, reason="invalid_token")
+
+                if row["is_revoked"] or not row["conn_active"]:
+                    return VerificationResult(False, reason="token_or_connection_revoked")
+
+                if row["expires_at"] and row["expires_at"] < datetime.now(UTC):
+                    return VerificationResult(False, reason="token_expired")
+
+                # Asynchronously touch last_used_at with reference retention
+                task = asyncio.create_task(self._update_last_used(row["token_id"]))
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+
+            finally:
+                await conn.close()
+
+            # Decrypt target connection string
+            decrypted_dsn = decrypt_dsn(row["encrypted_dsn"], self._encryption_key)
+
+            # Determine effective policies
+            read_only = (
+                row["read_only_override"]
+                if row["read_only_override"] is not None
+                else row["conn_read_only"]
+            )
+            raw_schemas = row["allowed_schemas_override"] or row["conn_allowed_schemas"]
+            allowed_schemas = tuple(raw_schemas) if raw_schemas else ("public",)
+            statement_timeout = row["statement_timeout_ms"] or 15000
+            max_rows = row["max_result_rows"] or 500
+
+            # Provision / get database pool
+            db = await self._db_manager.get_or_create(
+                str(row["connection_id"]),
+                decrypted_dsn,
+                read_only=read_only,
+                statement_timeout_ms=statement_timeout,
+            )
+
+            principal = Principal(
+                kind="developer_token",
+                token_id=str(row["token_id"]),
+                user_id=str(row["user_id"]),
+                connection_id=str(row["connection_id"]),
+                connection_slug=row["connection_slug"],
+                read_only=read_only,
+                allowed_schemas=allowed_schemas,
+                statement_timeout_ms=statement_timeout,
+                max_result_rows=max_rows,
+            )
+
+            async with self._lock:
+                self._cache[token_hash] = _CachedToken(principal, db, now)
+
+            return VerificationResult(True, principal=principal, database=db)
+
+        except Exception as exc:
+            log.error("neon_token_verification_failed", error=str(exc))
+            return VerificationResult(False, reason="verification_service_error")
+
+    async def _update_last_used(self, token_id: Any) -> None:
+        try:
+            conn = await asyncpg.connect(self._platform_url, timeout=5.0)
+            try:
+                await conn.execute(
+                    "UPDATE public.developer_tokens SET last_used_at = NOW() WHERE id = $1",
+                    token_id,
+                )
+            finally:
+                await conn.close()
+        except Exception as exc:
+            log.debug("last_used_update_failed", error=str(exc))
+
+
+class BearerAuthMiddleware:
+    """Guards the MCP path; leaves health routes alone."""
 
     def __init__(
         self,
         app: ASGIApp,
         *,
-        verifier: SecretVerifier,
+        verifier: Any,
         protected_path: str,
         enabled: bool = True,
     ) -> None:
@@ -124,62 +253,52 @@ class BearerAuthMiddleware:
             return
 
         assert token is not None
-        result = self._verifier.verify(token)
+        if inspect.iscoroutinefunction(getattr(self._verifier, "verify", None)):
+            result = await self._verifier.verify(token)
+        else:
+            result = self._verifier.verify(token)
+
         if not result.ok:
             await self._reject(scope, send, reason=result.reason, token=token)
             return
 
-        # Carried in the ASGI scope so a later tenant-aware verifier can hand the
-        # principal to request handling without a global.
-        scope["postgres_mcp_principal"] = {
+        scope["postgres_mcp_principal"] = result.principal or {
             "kind": "static_secret",
             "secret_index": result.secret_index,
         }
-        await self.app(scope, receive, send)
+
+        # Bind context variables for this request task
+        tok_p = current_principal.set(result.principal)
+        tok_d = current_database.set(result.database)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            current_principal.reset(tok_p)
+            current_database.reset(tok_d)
 
     def _is_protected(self, scope: Scope) -> bool:
-        """Match the MCP path exactly, after removing any mount prefix.
-
-        ``root_path`` is stripped because a reverse proxy or ASGI mount can prefix the
-        path; comparing the raw path would silently stop protecting ``/mcp`` the moment
-        the server was mounted under a sub-path.
-        """
         root_path = scope.get("root_path", "") or ""
         path = scope.get("path", "") or ""
         if root_path and path.startswith(root_path):
             path = path[len(root_path) :] or "/"
-        normalized = path.rstrip("/") or "/"
-        return normalized == self._protected_path
+        return path == self._protected_path or path.startswith(self._protected_path + "/")
 
     async def _reject(
-        self, scope: Scope, send: Send, *, reason: str, token: str | None = None
+        self,
+        scope: Scope,
+        send: Send,
+        *,
+        reason: str,
+        token: str | None = None,
     ) -> None:
-        """Respond 401 without reading the request body.
-
-        Returning before touching ``receive`` means an unauthenticated caller cannot make
-        us buffer a large body; the connection is closed with the response.
-        """
-        client = scope.get("client")
-        log.warning(
-            "auth_rejected",
-            reason=reason,
-            client_ip=client[0] if client else None,
-            # A short hash, never the token: it correlates repeated attempts from one
-            # client in the logs while remaining useless to anyone reading them.
-            token_fingerprint=fingerprint(token) if token else None,
-        )
+        log.warning("mcp_auth_failed", reason=reason)
         await send(
             {
                 "type": "http.response.start",
                 "status": 401,
                 "headers": [
                     (b"content-type", b"application/json"),
-                    # Advertises the scheme without a resource-metadata pointer: we are
-                    # not an OAuth resource server, so pointing at discovery would send
-                    # clients somewhere that does not exist.
                     (b"www-authenticate", b'Bearer realm="postgres-mcp"'),
-                    (b"content-length", str(len(_UNAUTHORIZED_BODY)).encode()),
-                    (b"cache-control", b"no-store"),
                 ],
             }
         )
@@ -187,24 +306,17 @@ class BearerAuthMiddleware:
 
 
 def _extract_bearer(scope: Scope) -> tuple[str | None, str | None]:
-    """Pull the bearer token out of the request headers.
-
-    Returns ``(token, None)`` on success or ``(None, reason)`` on failure.
-    """
-    for name, value in scope.get("headers", []):
-        if name.lower() != b"authorization":
-            continue
-        try:
-            header = value.decode("latin-1").strip()
-        except UnicodeDecodeError:
-            return None, "undecodable_header"
-
-        scheme, _, credentials = header.partition(" ")
-        if scheme.lower() != "bearer":
-            return None, "wrong_scheme"
-        credentials = credentials.strip()
-        if not credentials:
-            return None, "empty_token"
-        return credentials, None
-
-    return None, "missing_header"
+    for header, value in scope.get("headers", []):
+        if header.lower() == b"authorization":
+            try:
+                text = value.decode("utf-8")
+            except UnicodeDecodeError:
+                return None, "malformed_authorization_header"
+            parts = text.split(" ", 1)
+            if len(parts) != 2 or parts[0].lower() != "bearer":
+                return None, "malformed_authorization_header"
+            token = parts[1].strip()
+            if not token:
+                return None, "empty_bearer_token"
+            return token, None
+    return None, "missing_authorization_header"
