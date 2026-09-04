@@ -1,0 +1,302 @@
+"""Environment-driven configuration (L1).
+
+Everything the server does is configurable here and nowhere else; there is no code path
+that reads ``os.environ`` directly. Validation is deliberately aggressive: a
+misconfigured security control is worse than a server that refuses to start, so bad
+*configuration* is fatal at import time.
+
+The one thing that is **not** fatal is an unreachable database. It is external and
+outside our control; see ``app/api/health.py`` for why failing fast on it would turn a
+database blip into a container restart loop.
+"""
+
+from __future__ import annotations
+
+import enum
+from typing import Annotated, Literal
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.exceptions import ConfigurationError
+
+# Values shipped in .env.example. If one of these reaches production it means nobody
+# set a real secret, so we refuse to start rather than accept a publicly known token.
+_PLACEHOLDER_SECRETS = frozenset(
+    {
+        "replace-with-a-long-random-secret",
+        "replace-with-secure-secret",
+        "changeme",
+        "change-me",
+        "secret",
+        "password",
+    }
+)
+
+MIN_SECRET_LENGTH = 32
+
+# asyncpg's client-side timeout cancels a query by opening a *new* connection to send a
+# cancel request, and terminates the connection if that fails. So PostgreSQL's own
+# statement_timeout must fire first: it kills the query and leaves the connection
+# usable. This is the margin, in seconds, by which the client timeout trails the server.
+CLIENT_TIMEOUT_MARGIN_SECONDS = 5
+
+
+class Capability(enum.StrEnum):
+    """What this deployment is allowed to do.
+
+    Split three ways rather than one ``READ_ONLY`` boolean because "let the agent insert
+    a row" and "let the agent run DDL" are different risk decisions; collapsing them
+    forces operators to pick the unsafe option to get the safe-ish one.
+    """
+
+    READ = "read"
+    WRITE = "write"
+    ADMIN = "admin"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+        # Secrets must never be rendered by an accidental repr() or a structlog event.
+        hide_input_in_errors=True,
+    )
+
+    # --- required ---------------------------------------------------------------------
+
+    database_url: SecretStr = Field(
+        ...,
+        description="PostgreSQL DSN, e.g. postgresql://user:pass@host:5432/db",
+    )
+    mcp_secret: SecretStr = Field(
+        default=SecretStr(""),
+        description="Bearer token(s) for the /mcp endpoint. Comma-separated to rotate.",
+    )
+
+    # --- transport --------------------------------------------------------------------
+
+    mcp_host: str = "0.0.0.0"  # noqa: S104 - binding all interfaces is the point in a container
+    mcp_port: int = Field(default=8000, ge=1, le=65535)
+    mcp_path: str = "/mcp"
+    mcp_auth_enabled: bool = True
+    mcp_stateless_http: bool = False
+    mcp_json_response: bool = False
+
+    # Empty means "accept any Host/Origin", which is correct behind a reverse proxy that
+    # terminates TLS and sets the public hostname. Populate to lock the server down.
+    mcp_allowed_hosts: str = ""
+    mcp_allowed_origins: str = ""
+
+    max_concurrent_requests: int = Field(default=8, ge=1, le=1024)
+
+    # --- database ---------------------------------------------------------------------
+
+    database_pool_min_size: int = Field(default=0, ge=0, le=100)
+    database_pool_max_size: int = Field(default=10, ge=1, le=100)
+    database_acquire_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
+    database_statement_cache_size: int = Field(default=100, ge=0)
+    database_ssl_mode: Literal[
+        "disable", "allow", "prefer", "require", "verify-ca", "verify-full"
+    ] = "prefer"
+    database_ssl_root_cert: str = ""
+    pgbouncer_transaction_mode: bool = False
+
+    # --- limits and timeouts ----------------------------------------------------------
+
+    query_timeout_seconds: int = Field(default=30, ge=1, le=3600)
+    statement_timeout_ms: int = Field(default=15_000, ge=100, le=3_600_000)
+    lock_timeout_ms: int = Field(default=5_000, ge=100, le=600_000)
+    idle_in_transaction_timeout_ms: int = Field(default=60_000, ge=1_000)
+    temp_file_limit_kb: int = Field(default=1_048_576, ge=1024)
+    work_mem_kb: int = Field(default=16_384, ge=64)
+
+    max_result_rows: int = Field(default=1_000, ge=1, le=1_000_000)
+    max_result_bytes: int = Field(default=1_048_576, ge=4096)
+    max_cell_chars: int = Field(default=4_096, ge=64)
+    max_query_length: int = Field(default=50_000, ge=16, le=10_000_000)
+
+    # --- policy -----------------------------------------------------------------------
+
+    read_only: bool = True
+    enable_dangerous_tools: bool = False
+    allow_ddl: bool = False
+
+    # Empty means "every non-system schema". Populate to stop a read-only server from
+    # happily dumping, say, an auth schema.
+    allowed_schemas: str = ""
+
+    # --- operations -------------------------------------------------------------------
+
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    log_format: Literal["json", "console"] = "json"
+    log_sql: bool = False
+    shutdown_grace_seconds: float = Field(default=10.0, ge=0, le=300)
+    readiness_cache_seconds: float = Field(default=5.0, ge=0, le=60)
+
+    # --- validators -------------------------------------------------------------------
+
+    @field_validator("database_url")
+    @classmethod
+    def _check_dsn(cls, value: SecretStr) -> SecretStr:
+        dsn = value.get_secret_value().strip()
+        if not dsn:
+            raise ValueError("DATABASE_URL must not be empty")
+        # A SQLAlchemy-style DSN is the single most common paste error here, and asyncpg
+        # rejects it with an opaque message, so name the fix explicitly.
+        if "+" in dsn.split("://", 1)[0]:
+            raise ValueError(
+                "DATABASE_URL must be a plain libpq DSN, not a SQLAlchemy one. "
+                "Use 'postgresql://user:pass@host:5432/db' "
+                "(drop the '+asyncpg' / '+psycopg2' driver suffix)."
+            )
+        if not dsn.startswith(("postgresql://", "postgres://")):
+            raise ValueError("DATABASE_URL must start with postgresql:// or postgres://")
+        return value
+
+    @field_validator("mcp_path")
+    @classmethod
+    def _check_path(cls, value: str) -> str:
+        if not value.startswith("/"):
+            raise ValueError("MCP_PATH must start with '/'")
+        return value.rstrip("/") or "/"
+
+    @model_validator(mode="after")
+    def _check_invariants(self) -> Settings:
+        if self.database_pool_min_size > self.database_pool_max_size:
+            raise ValueError(
+                "DATABASE_POOL_MIN_SIZE must be <= DATABASE_POOL_MAX_SIZE "
+                f"(got {self.database_pool_min_size} > {self.database_pool_max_size})"
+            )
+
+        # See CLIENT_TIMEOUT_MARGIN_SECONDS: PostgreSQL must give up before asyncpg does.
+        if self.statement_timeout_ms / 1000 >= self.query_timeout_seconds:
+            raise ValueError(
+                "STATEMENT_TIMEOUT_MS must be below QUERY_TIMEOUT_SECONDS so PostgreSQL "
+                "cancels the query before the client does (a client-side cancel churns "
+                f"connections). Got statement_timeout={self.statement_timeout_ms}ms, "
+                f"query_timeout={self.query_timeout_seconds}s; try "
+                f"QUERY_TIMEOUT_SECONDS="
+                f"{int(self.statement_timeout_ms / 1000) + CLIENT_TIMEOUT_MARGIN_SECONDS}."
+            )
+
+        if self.max_concurrent_requests > self.database_pool_max_size:
+            raise ValueError(
+                "MAX_CONCURRENT_REQUESTS must not exceed DATABASE_POOL_MAX_SIZE, or "
+                "concurrent tool calls degrade into opaque connection-acquire timeouts "
+                f"({self.max_concurrent_requests} > {self.database_pool_max_size})."
+            )
+
+        if self.mcp_auth_enabled:
+            secrets = self.secrets
+            if not secrets:
+                raise ValueError(
+                    "MCP_SECRET is required when MCP_AUTH_ENABLED is true. Generate one "
+                    "with: python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+                )
+            for secret in secrets:
+                if secret.lower() in _PLACEHOLDER_SECRETS:
+                    raise ValueError(
+                        "MCP_SECRET is set to a placeholder value from .env.example. "
+                        "Generate a real one before deploying."
+                    )
+                if len(secret) < MIN_SECRET_LENGTH:
+                    raise ValueError(
+                        f"each MCP_SECRET must be at least {MIN_SECRET_LENGTH} characters "
+                        f"(got {len(secret)})"
+                    )
+
+        needs_ca = self.database_ssl_mode in ("verify-ca", "verify-full")
+        if needs_ca and not self.database_ssl_root_cert:
+            raise ValueError(
+                f"DATABASE_SSL_MODE={self.database_ssl_mode} requires "
+                "DATABASE_SSL_ROOT_CERT to point at a CA bundle inside the container."
+            )
+
+        return self
+
+    # --- derived ----------------------------------------------------------------------
+
+    @property
+    def secrets(self) -> tuple[str, ...]:
+        """Accepted bearer tokens.
+
+        A tuple rather than one value so a secret can be rotated by appending the new
+        one, redeploying, moving clients over, then removing the old one — no downtime.
+        """
+        raw = self.mcp_secret.get_secret_value()
+        return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+    @property
+    def allowed_schema_list(self) -> tuple[str, ...]:
+        return tuple(part.strip() for part in self.allowed_schemas.split(",") if part.strip())
+
+    @property
+    def allowed_host_list(self) -> tuple[str, ...]:
+        return tuple(part.strip() for part in self.mcp_allowed_hosts.split(",") if part.strip())
+
+    @property
+    def allowed_origin_list(self) -> tuple[str, ...]:
+        return tuple(part.strip() for part in self.mcp_allowed_origins.split(",") if part.strip())
+
+    @property
+    def client_query_timeout(self) -> float:
+        """The asyncpg-side timeout, always above PostgreSQL's statement_timeout."""
+        return float(self.query_timeout_seconds)
+
+    def redaction_targets(self) -> tuple[str, ...]:
+        """Literal secret values the log redactor must scrub wherever they appear."""
+        targets = [self.database_url.get_secret_value(), *self.secrets]
+        dsn = self.database_url.get_secret_value()
+        # The password alone is worth scrubbing: it shows up in asyncpg error text
+        # without the surrounding DSN.
+        if "@" in dsn and "://" in dsn:
+            userinfo = dsn.split("://", 1)[1].split("@", 1)[0]
+            if ":" in userinfo:
+                password = userinfo.split(":", 1)[1]
+                if password:
+                    targets.append(password)
+        return tuple(t for t in targets if t)
+
+
+def enabled_capabilities(settings: Settings) -> frozenset[Capability]:
+    """Which tool groups this configuration turns on.
+
+    Kept as a pure function of settings, separately unit-tested across every flag
+    combination, so the tool surface is a property of configuration rather than of
+    scattered ``if`` statements inside tool modules.
+    """
+    caps = {Capability.READ}
+    if not settings.read_only:
+        caps.add(Capability.WRITE)
+        if settings.allow_ddl and settings.enable_dangerous_tools:
+            caps.add(Capability.ADMIN)
+    return frozenset(caps)
+
+
+Annotated_Settings = Annotated[Settings, "validated application settings"]
+
+
+def load_settings() -> Settings:
+    """Build settings from the environment, converting failure into a fatal error.
+
+    Pydantic's ``ValidationError`` message can embed offending input, so it is caught and
+    re-raised as a :class:`ConfigurationError` carrying only field names and reasons.
+    """
+    try:
+        return Settings()
+    except Exception as exc:
+        raise ConfigurationError(_format_validation_error(exc)) from None
+
+
+def _format_validation_error(exc: Exception) -> str:
+    errors = getattr(exc, "errors", None)
+    if not callable(errors):
+        return f"invalid configuration: {exc}"
+    lines = ["Invalid configuration:"]
+    for err in errors():
+        location = ".".join(str(p) for p in err.get("loc", ())) or "(root)"
+        lines.append(f"  - {location.upper()}: {err.get('msg', 'invalid')}")
+    return "\n".join(lines)

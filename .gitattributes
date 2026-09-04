@@ -1,0 +1,15 @@
+# Normalise to LF in the repository and on checkout.
+#
+# This project builds a Linux container from the checked-out tree, so CRLF line endings
+# picked up on a Windows clone would travel into the image. Pinning eol=lf keeps the
+# working copy identical on every platform.
+* text=auto eol=lf
+
+# Never touched: uv resolves this file byte-for-byte and the Docker build installs from
+# it with --frozen.
+uv.lock -text
+
+# Binary-ish, so diffs stay readable.
+*.png binary
+*.jpg binary
+*.gz binary

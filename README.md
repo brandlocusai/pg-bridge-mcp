@@ -1,0 +1,712 @@
+# postgres-mcp
+
+A production-grade, self-hosted **PostgreSQL MCP server**. It gives AI agents a safe,
+structured way to explore and query an existing PostgreSQL database over the Model
+Context Protocol — with every safety property enforced server-side, so none of them
+depend on the model behaving well.
+
+Docker-first, configured entirely by environment variables, and designed to deploy to a
+Linux VPS through [Dockploy](https://dokploy.com) with no source changes.
+
+```
+MCP client  ──▶  bearer auth  ──▶  tool validation  ──▶  SQL policy (AST)
+                                                              │
+             structured result  ◀──  PostgreSQL  ◀──  read-only pool + timeouts
+```
+
+- **27 tools** for schema introspection, querying, query analysis, CRUD and diagnostics
+- **Read-only by default**, enforced in four independent layers
+- **Streamable HTTP** transport at `/mcp`, so any remote MCP client can connect
+- **Bearer-token auth**, with rotation support
+- Output bounded by rows **and** bytes, so an agent cannot exhaust memory or context
+- Structured JSON logging with secret redaction, health endpoints, graceful shutdown
+
+---
+
+## Table of contents
+
+- [Quick start (local)](#quick-start-local)
+- [Deploy with Dockploy](#deploy-with-dockploy)
+- [Connecting an MCP client](#connecting-an-mcp-client)
+- [The tools](#the-tools)
+- [Security model](#security-model)
+- [Configuration reference](#configuration-reference)
+- [Operations](#operations)
+- [Development](#development)
+- [Architecture](#architecture)
+- [Known limits](#known-limits)
+
+---
+
+## Quick start (local)
+
+You need Docker and an existing PostgreSQL database. PostgreSQL is **not** part of this
+stack — nothing here can affect your data directory.
+
+```bash
+git clone <your-fork-url> postgres-mcp
+cd postgres-mcp
+
+cp .env.example .env
+# Edit .env: set DATABASE_URL, and generate a real MCP_SECRET with
+#   python -c "import secrets; print(secrets.token_urlsafe(48))"
+
+docker compose up --build -d
+```
+
+Then:
+
+```bash
+curl localhost:8000/health
+# {"status":"healthy","name":"postgres-mcp","version":"1.0.0",...}
+
+curl localhost:8000/health/ready
+# {"status":"ready",...,"read_only_guard_verified":true,"pools":{...}}
+```
+
+`/health/ready` reporting `read_only_guard_verified: true` means the server attempted a
+write against your database at startup and PostgreSQL refused it. That is the read-only
+guarantee proven against *your* deployment, not asserted.
+
+The MCP endpoint is at `http://localhost:8000/mcp`. See
+[Connecting an MCP client](#connecting-an-mcp-client).
+
+### No Docker?
+
+```bash
+uv sync --extra dev
+DATABASE_URL=postgresql://... MCP_SECRET=$(python -c "import secrets;print(secrets.token_urlsafe(48))") \
+  uv run python -m app.main
+```
+
+---
+
+## Deploy with Dockploy
+
+This assumes PostgreSQL already exists somewhere reachable. No SSH, no manual `docker`
+commands, and no files edited on the server.
+
+### 1. Push the project to GitHub
+
+```bash
+git add .
+git commit -m "Add postgres-mcp"
+git push
+```
+
+`.env` is git-ignored. Secrets go in Dockploy, never in the repository.
+
+### 2. Create a dedicated PostgreSQL role
+
+Do this before deploying. It is the layer that holds even if every other control fails —
+see [Security model](#security-model).
+
+```sql
+-- A role that can read, and nothing else.
+CREATE ROLE mcp_readonly LOGIN PASSWORD 'use-a-long-random-password';
+
+-- Let it see the database and the schemas you want exposed.
+GRANT CONNECT ON DATABASE your_database TO mcp_readonly;
+GRANT USAGE ON SCHEMA public TO mcp_readonly;
+
+-- Read-only on existing tables...
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO mcp_readonly;
+-- ...and on tables created later.
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO mcp_readonly;
+
+-- Explicitly deny the schema-creation right PUBLIC has by default in PostgreSQL < 15.
+REVOKE CREATE ON SCHEMA public FROM mcp_readonly;
+
+-- Repeat GRANT USAGE / GRANT SELECT for each additional schema you want readable.
+-- Do NOT grant on schemas holding credentials or personal data you don't want an agent
+-- to read: this is the authoritative access control, not ALLOWED_SCHEMAS.
+```
+
+If you need writes, grant `INSERT, UPDATE, DELETE` on specific tables only — never
+`ALL PRIVILEGES`, and never on tables the agent has no business changing.
+
+### 3. Create the application in Dockploy
+
+- **Create Application** → **Docker Compose**
+- Connect your Git repository, select the branch
+- Compose path: `docker-compose.yml`
+
+### 4. Configure environment variables
+
+In the application's **Environment** tab:
+
+```env
+DATABASE_URL=postgresql://mcp_readonly:the-password@your-db-host:5432/your_database
+MCP_SECRET=<output of: python -c "import secrets; print(secrets.token_urlsafe(48))">
+
+READ_ONLY=true
+ALLOWED_SCHEMAS=public
+LOG_LEVEL=INFO
+```
+
+`ALLOWED_SCHEMAS` is worth setting even on a read-only server. Without it, the server
+will read any table the role can reach.
+
+Leave `MCP_ALLOWED_HOSTS` **empty**. Dockploy's proxy sets `Host` to your public domain,
+and enabling host validation without listing that domain makes the server answer
+`HTTP 421` to everything.
+
+### 5. Deploy
+
+Dockploy builds the image and starts the container. Watch the deploy log — a
+configuration mistake fails fast with a message naming the variable:
+
+```
+FATAL: Invalid configuration:
+  - MCP_SECRET: each MCP_SECRET must be at least 32 characters (got 8)
+```
+
+### 6. Configure the domain
+
+In the **Domains** tab:
+
+- Host: `mcp.your-domain.com`
+- Container port: `8000`
+- Path: `/`
+
+### 7. Enable HTTPS
+
+Turn on **Certificate → Let's Encrypt**. Do not skip this: the bearer token is sent in a
+request header, and over plain HTTP it is readable by anything on the path.
+
+### 8. Verify
+
+```bash
+curl https://mcp.your-domain.com/health
+curl https://mcp.your-domain.com/health/ready
+```
+
+`/health/ready` must report `"read_only_guard_verified": true`. If it reports
+`read_only_guard_unverified`, your database connection is going through a pooler that is
+dropping the read-only setting — see [PgBouncer](#pgbouncer-and-connection-poolers).
+
+### 9. Confirm the endpoint is protected
+
+```bash
+curl -X POST https://mcp.your-domain.com/mcp
+# {"error":"unauthorized",...}   ← 401. If this returns anything else, stop and check
+#                                  MCP_AUTH_ENABLED.
+```
+
+### 10. Connect your MCP client
+
+Point it at `https://mcp.your-domain.com/mcp` with the bearer token — see below.
+
+---
+
+## Connecting an MCP client
+
+The endpoint speaks **Streamable HTTP** and authenticates with
+`Authorization: Bearer <MCP_SECRET>`.
+
+### Claude Code
+
+```bash
+claude mcp add --transport http postgres https://mcp.your-domain.com/mcp \
+  --header "Authorization: Bearer YOUR_MCP_SECRET"
+```
+
+### Claude Desktop / Cursor / Windsurf
+
+```json
+{
+  "mcpServers": {
+    "postgres": {
+      "type": "http",
+      "url": "https://mcp.your-domain.com/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_MCP_SECRET"
+      }
+    }
+  }
+}
+```
+
+### VS Code (`.vscode/mcp.json`)
+
+Uses an input prompt so the token is not committed:
+
+```json
+{
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "mcp-secret",
+      "description": "postgres-mcp bearer token",
+      "password": true
+    }
+  ],
+  "servers": {
+    "postgres": {
+      "type": "http",
+      "url": "https://mcp.your-domain.com/mcp",
+      "headers": { "Authorization": "Bearer ${input:mcp-secret}" }
+    }
+  }
+}
+```
+
+### Any Python client
+
+```python
+import httpx2
+from mcp.client.client import Client
+from mcp.client.streamable_http import streamable_http_client
+
+async with httpx2.AsyncClient(
+    headers={"Authorization": "Bearer YOUR_MCP_SECRET"}
+) as http:
+    transport = streamable_http_client("https://mcp.your-domain.com/mcp", http_client=http)
+    async with Client(transport) as client:
+        tools = await client.list_tools()
+        result = await client.call_tool("list_schemas", {})
+```
+
+---
+
+## The tools
+
+24 tools on a read-only server; 27 when writes are enabled. The write tools are **not
+registered at all** in read-only mode, so an agent never sees a capability the server
+does not have.
+
+### Schema introspection
+
+| Tool | Purpose |
+|---|---|
+| `list_schemas` | Schemas, with table counts. Start here. |
+| `list_tables` | Tables with row estimates and sizes |
+| `describe_table` | **Everything about one table in one call** — columns, types, keys, indexes, constraints |
+| `list_columns` | Columns with types, nullability, defaults |
+| `list_indexes` | Indexes with definitions (partial and expression indexes rendered correctly) |
+| `list_constraints` | Primary keys, unique, check, exclusion, foreign keys |
+| `list_foreign_keys` | Relationships with both sides resolved and `ON DELETE`/`ON UPDATE` actions |
+| `list_views` | Views **and** materialized views, flagged by kind |
+| `list_functions` | User-defined functions (extension-owned ones excluded) |
+| `list_triggers` | User triggers (internal FK triggers excluded) |
+
+Prefer `describe_table` — it costs one round trip instead of six, and round trips
+dominate an agent loop.
+
+### Data access
+
+| Tool | Purpose |
+|---|---|
+| `read_table` | Paginated rows from one table. No SQL needed. |
+| `query_table` | The same, plus structured filters. Still no SQL. |
+| `execute_sql` | Arbitrary SQL, for joins, aggregates and window functions |
+| `count_rows` | Exact count, optionally filtered |
+
+### Query analysis
+
+| Tool | Purpose |
+|---|---|
+| `explain_query` | Query plan **without running the query** |
+| `analyze_query` | Plan with real timings — **executes the query**; gated behind `ENABLE_DANGEROUS_TOOLS` |
+
+Both return a flattened node list plus derived findings ("Sequential scan on orders with
+a filter; an index on the filtered columns would avoid reading every row"), so an agent
+can answer *why is this query slow?* rather than being handed a raw plan tree.
+
+### CRUD (only when `READ_ONLY=false`)
+
+| Tool | Purpose |
+|---|---|
+| `insert_rows` | Insert rows, one atomic statement, with `RETURNING` |
+| `update_rows` | Update matching rows — **requires filters** unless `all_rows=true` |
+| `delete_rows` | Delete matching rows — **requires filters** unless `all_rows=true` |
+
+Structured arguments only. Values are always bound parameters; identifiers are validated
+against `pg_catalog` and then quoted. There is no argument through which caller text
+becomes SQL syntax.
+
+### Metadata and diagnostics
+
+| Tool | Purpose |
+|---|---|
+| `database_info` | Database identity, size, and the server's active safety policy |
+| `postgres_version` | Version as text and as a comparable integer |
+| `list_extensions` | Installed extensions, flagging outdated ones |
+| `list_enum_types` | Enum labels in declaration order |
+| `database_health` | Cache hit ratio, rollbacks, deadlocks, temp files, with findings |
+| `connection_stats` | Connections by state, slot usage, and this server's own pool |
+| `table_stats` | Access patterns, dead-tuple ratios, sizes, vacuum times |
+| `index_stats` | Index usage, flagging never-scanned indexes |
+
+---
+
+## Security model
+
+**The model is untrusted input.** Nothing here relies on the agent cooperating.
+
+### Four independent layers
+
+Each holds if the others fail.
+
+**1. Configuration.** `READ_ONLY=true` is the default. Write tools are not registered,
+so they do not appear in `tools/list`. (Honesty and UX — not itself a security control.)
+
+**2. SQL classification.** Submitted SQL is parsed into an AST with
+[sqlglot](https://github.com/tobymao/sqlglot) and checked against an **allow-list**, not
+a deny-list — a deny-list is only as complete as its enumeration, and an allow-list is
+wrong in the safe direction. The whole tree is walked, not just the root node, because
+several statements present a benign `SELECT` while writing underneath:
+
+```sql
+WITH x AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM x  -- refused
+SELECT id INTO archive FROM users                                  -- refused
+CREATE TABLE t AS SELECT * FROM users                              -- refused
+```
+
+Also refused: chained statements (`SELECT 1; DROP TABLE users`), `TRUNCATE`, `COPY`
+(including `COPY … PROGRAM`), `GRANT`/`REVOKE`, `SET`/`RESET`/`DISCARD` (these could
+switch off the read-only guard), `VACUUM`, `REINDEX`, `ALTER SYSTEM`, `DO`, `CALL`,
+`LISTEN`, `PREPARE`, and `SELECT … FOR UPDATE`. Anything sqlglot **cannot** parse is
+refused — a parser gap must fail closed, not open.
+
+Side-effecting functions are refused separately, because a PostgreSQL read-only
+transaction does *not* block them: `pg_terminate_backend`, `pg_read_file`, `lo_import`,
+`nextval`, `setval`, `dblink_exec`, `pg_sleep` and others.
+
+**3. PostgreSQL itself.** Every read runs on a pool with
+`default_transaction_read_only=on`, inside a transaction opened `readonly=True`. When
+writes are enabled there are **two pools**, and the read pool still carries the read-only
+setting — so the SELECT path is structurally incapable of writing.
+
+This is *verified, not assumed*. At startup the server attempts a write on the read pool
+and requires SQLSTATE `25006`; each read transaction then re-checks
+`transaction_read_only`. If either fails, `/health/ready` goes red rather than the server
+quietly losing the control. (This exists because PgBouncer in transaction mode silently
+drops untracked startup parameters — the guard would otherwise evaporate with no error.)
+
+Additionally, user SQL is **never** passed to asyncpg's `execute()`. Its own docstring
+notes it "can execute many SQL commands at once", so `SELECT 1; DROP TABLE users` would
+run both halves. Only `fetch`/`cursor`/`prepare` are used, which go through the extended
+protocol and reject multi-statement input at the wire level — a second, independent
+defence that does not depend on sqlglot's completeness.
+
+**4. Database permissions.** A least-privilege role, as in
+[step 2 of the deploy guide](#2-create-a-dedicated-postgresql-role). **This is the
+authoritative layer.** Everything above is defence in depth around it.
+
+### Resource limits
+
+Read-only does not mean cheap. A cartesian join or `generate_series(1, 1e12)` is a
+perfectly legal read that can saturate a production database, so:
+
+- `statement_timeout` (default 15s) cancels runaway queries. Kept low deliberately: a
+  long read-only transaction holds an `xmin` and blocks `VACUUM` from cleaning up rows.
+- `temp_file_limit`, `work_mem` and `lock_timeout` bound disk, memory and lock waits.
+- `idle_in_transaction_session_timeout` reaps a connection a dropped client left behind.
+- `MAX_CONCURRENT_REQUESTS` caps simultaneous tool calls, so one client holding many
+  sessions cannot drain the pool.
+
+### Output limits
+
+- `MAX_RESULT_ROWS` (1000), via a server-side cursor — a `SELECT` over ten million rows
+  transfers ~1001, not ten million.
+- `MAX_RESULT_BYTES` (1 MiB) and `MAX_CELL_CHARS` (4 KiB). Rows alone are the wrong unit:
+  a single row can hold a gigabyte of `bytea` or `jsonb`.
+- Truncation is always reported (`"truncated": true`, `"total_rows": "unknown"`, plus a
+  note telling the agent to page or aggregate), so a partial result is never mistaken for
+  a complete one.
+
+### Authentication
+
+`Authorization: Bearer <MCP_SECRET>`, compared with `hmac.compare_digest`. The middleware
+guards the MCP path only, rejects before reading the request body, and logs a truncated
+hash of a rejected token rather than the token. `MCP_SECRET` accepts a comma-separated
+list, so rotation is: add the new secret → move clients over → remove the old one.
+
+`/health` and `/health/ready` are unauthenticated by design (an orchestrator cannot
+present a token), so their bodies are written as public documents: pool counters and
+coarse reason codes, never a host, role or raw database error.
+
+### Production checklist
+
+- [ ] A dedicated PostgreSQL role with only the privileges needed
+- [ ] `READ_ONLY=true` unless writes are genuinely required
+- [ ] `ALLOWED_SCHEMAS` set to the schemas an agent should see
+- [ ] `MCP_SECRET` long and random (48+ bytes), rotated periodically
+- [ ] HTTPS enabled on the Dockploy domain
+- [ ] PostgreSQL not reachable from the public internet; restrict it to the MCP host
+- [ ] `DATABASE_SSL_MODE=verify-full` with a pinned CA if the database is remote
+- [ ] `LOG_SQL=false` (the default) unless you accept query text in your logs
+- [ ] Container port not published to the host — let Dockploy's proxy reach it internally
+- [ ] Database resource usage monitored
+
+---
+
+## Configuration reference
+
+Everything is configured by environment variable and validated at startup. See
+[`.env.example`](.env.example) for the annotated version.
+
+### Required
+
+| Variable | Description |
+|---|---|
+| `DATABASE_URL` | libpq DSN. **Not** SQLAlchemy-style — drop any `+asyncpg` suffix. |
+| `MCP_SECRET` | Bearer token, min 32 chars. Comma-separate to rotate. |
+
+### Safety
+
+| Variable | Default | Description |
+|---|---|---|
+| `READ_ONLY` | `true` | `false` enables writes and the CRUD tools |
+| `ALLOWED_SCHEMAS` | *(all non-system)* | Comma-separated schema allow-list |
+| `ALLOW_DDL` | `false` | Permit DDL. Requires `ENABLE_DANGEROUS_TOOLS` too. |
+| `ENABLE_DANGEROUS_TOOLS` | `false` | Enables `EXPLAIN ANALYZE` and, with `ALLOW_DDL`, DDL |
+
+### Transport
+
+| Variable | Default | Description |
+|---|---|---|
+| `MCP_HOST` | `0.0.0.0` | Bind address. Must be `0.0.0.0` in a container. |
+| `MCP_PORT` | `8000` | Bind port |
+| `MCP_PATH` | `/mcp` | MCP endpoint path |
+| `MCP_AUTH_ENABLED` | `true` | Never disable on a reachable network |
+| `MCP_ALLOWED_HOSTS` | *(empty)* | Host allow-list. **Leave empty behind a proxy** or you get HTTP 421. |
+| `MCP_ALLOWED_ORIGINS` | *(empty)* | Origin allow-list, for browser clients |
+| `MCP_STATELESS_HTTP` | `false` | Drop session state so replicas need no sticky sessions |
+| `MAX_CONCURRENT_REQUESTS` | `8` | Simultaneous tool calls. Must be ≤ pool max. |
+
+### Database
+
+| Variable | Default | Description |
+|---|---|---|
+| `DATABASE_POOL_MIN_SIZE` | `0` | `0` lets the container start before the database is up |
+| `DATABASE_POOL_MAX_SIZE` | `10` | Maximum pooled connections (per pool) |
+| `DATABASE_ACQUIRE_TIMEOUT_SECONDS` | `10` | Wait for a free connection |
+| `DATABASE_SSL_MODE` | `prefer` | `disable`…`verify-full`. `require` encrypts but verifies nothing. |
+| `DATABASE_SSL_ROOT_CERT` | *(empty)* | CA bundle path; required for `verify-ca`/`verify-full` |
+| `PGBOUNCER_TRANSACTION_MODE` | `false` | Set when behind PgBouncer in transaction mode |
+
+### Limits
+
+| Variable | Default | Description |
+|---|---|---|
+| `STATEMENT_TIMEOUT_MS` | `15000` | Server-side cancel. Must be **below** `QUERY_TIMEOUT_SECONDS`. |
+| `QUERY_TIMEOUT_SECONDS` | `30` | Client-side timeout |
+| `LOCK_TIMEOUT_MS` | `5000` | Lock wait |
+| `IDLE_IN_TRANSACTION_TIMEOUT_MS` | `60000` | Reap abandoned transactions |
+| `TEMP_FILE_LIMIT_KB` | `1048576` | Temp-file cap per session |
+| `WORK_MEM_KB` | `16384` | Sort/hash memory per operation |
+| `MAX_RESULT_ROWS` | `1000` | Row cap |
+| `MAX_RESULT_BYTES` | `1048576` | Total serialized size cap |
+| `MAX_CELL_CHARS` | `4096` | Per-value cap |
+| `MAX_QUERY_LENGTH` | `50000` | Longest accepted SQL |
+
+### Observability
+
+| Variable | Default | Description |
+|---|---|---|
+| `LOG_LEVEL` | `INFO` | `DEBUG`…`CRITICAL` |
+| `LOG_FORMAT` | `json` | `json` or `console` |
+| `LOG_SQL` | `false` | Log SQL text. Off by default — SQL contains data. |
+| `SHUTDOWN_GRACE_SECONDS` | `10` | Pool-close budget on SIGTERM |
+| `READINESS_CACHE_SECONDS` | `5` | How long a readiness probe is cached |
+
+---
+
+## Operations
+
+### Health endpoints
+
+| Endpoint | Use | Touches the database? |
+|---|---|---|
+| `GET /health` | Docker/Dockploy healthcheck | **No** |
+| `GET /health/ready` | Load balancer routing | Yes (cached ~5s) |
+
+The split is deliberate. A container healthcheck decides whether to *restart* the
+container, and restarting never fixes an unreachable database — so if liveness probed
+PostgreSQL, a brief database outage would restart every replica and they would all
+reconnect at once, turning a blip into a longer outage. Liveness answers only "is this
+process working?"; readiness answers "should traffic come here?".
+
+`/health/ready` reason codes: `starting`, `draining`, `database_unreachable`,
+`read_only_guard_unverified`.
+
+### Logging
+
+JSON to stdout, one line per MCP request:
+
+```json
+{"event":"mcp_request","request_id":"a3f...","mcp_tool":"execute_sql",
+ "duration_ms":12.4,"outcome":"success","level":"info","timestamp":"..."}
+```
+
+Tool *arguments* are never logged — they routinely contain SQL, and SQL routinely
+contains data. A redaction processor scrubs secret values and sensitive keys from every
+event as a backstop.
+
+### Graceful shutdown
+
+On `SIGTERM`: readiness turns red first (so the proxy stops routing here) → uvicorn stops
+accepting → in-flight queries finish → the pool closes within
+`SHUTDOWN_GRACE_SECONDS` → exit 0.
+
+Set `stop_grace_period` in Compose above `SHUTDOWN_GRACE_SECONDS + QUERY_TIMEOUT_SECONDS`
+(the shipped file uses 45s).
+
+### PgBouncer and connection poolers
+
+Behind **PgBouncer in transaction pooling mode**, set:
+
+```env
+PGBOUNCER_TRANSACTION_MODE=true
+```
+
+Two things break otherwise. asyncpg's per-connection prepared-statement cache produces
+intermittent `prepared statement "__asyncpg_stmt_N__" does not exist` errors, because a
+logical connection maps to different backends over time. More seriously, PgBouncer does
+not forward startup parameters that are not in `track_extra_parameters`, and
+`default_transaction_read_only` is exactly such a parameter — so the read-only guard would
+be silently dropped. This flag disables the statement cache and moves read-only
+enforcement into each transaction, where it travels with the transaction rather than the
+session.
+
+The server's startup self-test is what catches this in the first place: without the flag,
+`/health/ready` reports `read_only_guard_unverified` rather than serving traffic with the
+guard missing.
+
+### Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| `HTTP 421 Misdirected Request` | `MCP_ALLOWED_HOSTS` is set but does not include your domain. Leave it empty behind a proxy. |
+| `401 unauthorized` | Missing/wrong `Authorization: Bearer`, or wrong scheme |
+| `/health/ready` → `read_only_guard_unverified` | A pooler is dropping the read-only setting; see above |
+| `/health/ready` → `database_unreachable` | Check `DATABASE_URL`, network reachability, and `pg_hba.conf` |
+| `FATAL: ... must be a plain libpq DSN` | Remove `+asyncpg`/`+psycopg2` from `DATABASE_URL` |
+| `query_timeout` on a legitimate query | Raise `STATEMENT_TIMEOUT_MS` **and** `QUERY_TIMEOUT_SECONDS`, keeping the former lower |
+| Results always truncated | Raise `MAX_RESULT_ROWS`/`MAX_RESULT_BYTES`, or aggregate in SQL |
+
+---
+
+## Development
+
+```bash
+uv sync --extra dev
+
+uv run ruff check .          # lint
+uv run mypy app              # types
+uv run pytest                # unit + security (no database needed)
+```
+
+Integration tests need PostgreSQL and are skipped unless `TEST_DATABASE_URL` is set:
+
+```bash
+docker run -d --rm --name pgmcp-test \
+  -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:18-alpine
+
+TEST_DATABASE_URL=postgresql://postgres:pw@127.0.0.1:55432/postgres \
+  uv run pytest tests/integration
+
+docker stop pgmcp-test
+```
+
+Set `REQUIRE_DB=1` in CI to turn those skips into failures — otherwise a broken CI
+database makes the integration suite silently vanish, which is worse than failing.
+
+### Test layout
+
+| Directory | Needs a database? | Covers |
+|---|---|---|
+| `tests/unit` | No | Settings, result serialization, error mapping, tool surface, SDK contract |
+| `tests/security` | No | SQL policy corpus, identifier quoting, auth, secret redaction, HTTP transport |
+| `tests/integration` | Yes | Read-only enforcement, catalog queries, CRUD, timeouts, full MCP protocol |
+
+Around 85% of the suite runs with no database, which is deliberate: the SQL policy and
+result layers are pure, so the entire security corpus runs in under a second.
+
+Two tests assert *structural* properties over the source: that layers below the MCP
+boundary never import the SDK, and that user SQL never reaches `conn.execute()`. Both
+would otherwise be conventions that quietly decay.
+
+---
+
+## Architecture
+
+```
+app/
+  main.py                  process entry point, uvicorn, signal handling
+  exceptions.py            domain errors with stable codes (no dependencies)
+  version.py               build identity for /health
+  config/settings.py       pydantic-settings, fail-fast validation
+  config/logging.py        structlog JSON with redaction
+  observability/redact.py  secret scrubbing (logs and error messages)
+  sql/parse.py             sqlglot -> statement classification    (pure)
+  sql/policy.py            allow/deny decision                     (pure)
+  sql/identifiers.py       validation and quoting                  (pure)
+  db/pool.py               asyncpg pools, read-only guard, self-test
+  db/execute.py            cursor-based execution, EXPLAIN
+  db/results.py            JSON coercion, row/byte/cell budgets
+  catalog/                 pg_catalog queries, as (sql, params)
+  context.py               AppContext, ToolDeps, multi-tenancy seam
+  lifecycle.py             AppState for health probes and draining
+  tools/                   the 27 tools, as thin adapters
+  mcpsrv/server.py         composition root
+  mcpsrv/auth.py           bearer middleware
+  mcpsrv/middleware.py     request logging, concurrency cap
+  mcpsrv/errors.py         the single error boundary
+  api/health.py            liveness and readiness
+```
+
+Dependencies run one way only. `sql/`, `db/` and `catalog/` never import the MCP SDK, so
+they are testable without it and error translation happens in exactly one place. A test
+enforces this.
+
+Tools are attached by `register(mcp, deps, translator)` functions rather than import-time
+decorators. Import-time registration is cached, which would make it impossible to build
+two servers in one process — and that is precisely the test that matters most here
+("assert the tool set under `READ_ONLY=true` *and* under `false`"). Each tool is a
+two-line adapter over an implementation that takes a `Database` and plain arguments, so
+the logic is unit-testable and an SDK change touches only the adapters.
+
+### Multi-tenancy
+
+Left as a seam, not built. `resolve_database(ctx)` in `app/context.py` returns the single
+pool today; adding tenancy means changing that one function to select a pool, set a role,
+or apply an RLS session variable from the authenticated principal. `SecretVerifier` in
+`app/mcpsrv/auth.py` is the matching seam for per-tenant tokens.
+
+A `TenantContext` object with one possible value was deliberately *not* added: it would
+thread through all 27 tool signatures and every fixture while carrying no information.
+
+---
+
+## Known limits
+
+Stated plainly, because a security control you misunderstand is worse than one you
+don't have.
+
+- **`ALLOWED_SCHEMAS` is best-effort on raw SQL.** It is enforced exactly on qualified
+  table references, but an unqualified name resolves through `search_path` at execution
+  time, and set-returning functions can produce rows with no attributable schema.
+  Database grants are the authoritative control.
+- **Server-side cursors bound what we transfer, not what PostgreSQL does.** A query with
+  a sort or hash aggregate is fully computed server-side before the first row is
+  available. Cursors prevent *our* memory blowing up; they do not make a big query cheap.
+- **`EXPLAIN ANALYZE` ignores output limits** because the rows are consumed inside
+  PostgreSQL and never sent to us. It costs exactly as much as running the query, bounded
+  only by `statement_timeout`. That is why it is gated.
+- **Read-only mode does not prevent resource exhaustion.** See
+  [Resource limits](#resource-limits).
+- **`jsonb` is decoded to objects; `numeric` is returned as a string.** The latter is
+  deliberate — `numeric(38,10)` does not survive float64, and silently losing precision
+  on monetary data is the worst available failure. `NaN`/`Infinity` become `null`, since
+  they are not valid JSON.
+- **A shared bearer secret is a single principal.** There is no per-user attribution, and
+  every client with the token has identical access.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,90 @@
+[project]
+name = "postgres-mcp"
+version = "1.0.0"
+description = "Production-grade self-hosted PostgreSQL MCP server"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "mcp==2.1.1",
+    "asyncpg==0.31.0",
+    "pydantic>=2.12.0",
+    "pydantic-settings==2.15.0",
+    "structlog==26.1.0",
+    "sqlglot==30.18.0",
+    "uvicorn==0.52.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
+    "ruff==0.15.1",
+    "mypy==1.19.0",
+]
+
+[project.scripts]
+postgres-mcp = "app.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "unit: no database required",
+    "security: security-property assertions, no database required",
+    "integration: requires a live PostgreSQL via TEST_DATABASE_URL",
+    "slow: slower tests",
+]
+filterwarnings = [
+    "error::DeprecationWarning:app.*",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "S", "RUF"]
+ignore = [
+    "S101",    # assert is fine in this codebase's invariant checks
+    "SIM108",  # ternaries are not always clearer
+    "B008",    # FastMCP/pydantic-style defaults in signatures
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "E501"]
+
+# S608 flags f-string SQL construction. It is unavoidable here and, in these files,
+# deliberate: PostgreSQL cannot parameterize an identifier or a keyword, so schema,
+# table and column names have to be interpolated. What is interpolated is constrained
+# instead:
+#   - app/catalog/*  builds WHERE fragments from module-private constants and appends
+#                    only "$n" placeholders; no caller text reaches the SQL text.
+#   - app/tools/*    interpolates identifiers only after they are validated against
+#                    pg_catalog (app/tools/_shared.require_columns / require_relation)
+#                    and quoted (app/sql/identifiers.quote_identifier), and operators
+#                    only from a fixed allow-list. Values are always bound parameters.
+# The property is covered by tests/security/test_sql_injection.py rather than by this
+# rule, which cannot see the validation.
+"app/catalog/*.py" = ["S608"]
+"app/tools/query.py" = ["S608"]
+"app/tools/crud.py" = ["S608"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+disallow_untyped_decorators = false
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["asyncpg.*", "sqlglot.*"]
+ignore_missing_imports = true

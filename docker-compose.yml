@@ -1,0 +1,128 @@
+# Docker Compose stack for Dockploy.
+#
+# Contains the MCP server only. PostgreSQL is external and reached through DATABASE_URL —
+# so this file does not manage your data, and redeploying it cannot lose any.
+#
+# Dockploy provides the reverse proxy, TLS and domain routing, so there is no Traefik or
+# nginx service here either. Set the environment variables in Dockploy's Environment tab;
+# locally, copy .env.example to .env.
+
+services:
+  postgres-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Surfaced on /health so a rollback can be verified from outside the container.
+        # Dockploy populates this; it falls back to "unknown" locally.
+        GIT_SHA: ${GIT_SHA:-unknown}
+
+    restart: unless-stopped
+
+    environment:
+      # --- required ---------------------------------------------------------------
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      MCP_SECRET: ${MCP_SECRET:?MCP_SECRET is required}
+
+      # --- transport --------------------------------------------------------------
+      # 0.0.0.0 is required: a container that binds only to loopback is unreachable
+      # from the reverse proxy, no matter how the network is configured.
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8000
+      MCP_PATH: ${MCP_PATH:-/mcp}
+      MCP_AUTH_ENABLED: ${MCP_AUTH_ENABLED:-true}
+
+      # Leave empty behind Dockploy's proxy. The proxy sets Host to your public domain,
+      # and enabling Host validation without listing that domain answers every request
+      # with HTTP 421. Set it only if you expose the container port directly, or need
+      # browser-based MCP clients.
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
+
+      # --- safety -----------------------------------------------------------------
+      # Defaults to true. Turning this off is a deliberate decision, not an oversight.
+      READ_ONLY: ${READ_ONLY:-true}
+      # DDL additionally requires ENABLE_DANGEROUS_TOOLS; two switches, so neither alone
+      # allows schema changes.
+      ALLOW_DDL: ${ALLOW_DDL:-false}
+      ENABLE_DANGEROUS_TOOLS: ${ENABLE_DANGEROUS_TOOLS:-false}
+      # Strongly recommended: without it, a read-only server will happily read every
+      # table it can reach, including an auth schema.
+      ALLOWED_SCHEMAS: ${ALLOWED_SCHEMAS:-}
+
+      # --- database ---------------------------------------------------------------
+      DATABASE_POOL_MIN_SIZE: ${DATABASE_POOL_MIN_SIZE:-0}
+      DATABASE_POOL_MAX_SIZE: ${DATABASE_POOL_MAX_SIZE:-10}
+      DATABASE_SSL_MODE: ${DATABASE_SSL_MODE:-prefer}
+      DATABASE_SSL_ROOT_CERT: ${DATABASE_SSL_ROOT_CERT:-}
+      # Set true when connecting through PgBouncer in transaction pooling mode.
+      PGBOUNCER_TRANSACTION_MODE: ${PGBOUNCER_TRANSACTION_MODE:-false}
+
+      # --- limits -----------------------------------------------------------------
+      # STATEMENT_TIMEOUT_MS must stay below QUERY_TIMEOUT_SECONDS: PostgreSQL should
+      # cancel the query before the client does, or cancelling churns connections.
+      QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-30}
+      STATEMENT_TIMEOUT_MS: ${STATEMENT_TIMEOUT_MS:-15000}
+      MAX_RESULT_ROWS: ${MAX_RESULT_ROWS:-1000}
+      MAX_RESULT_BYTES: ${MAX_RESULT_BYTES:-1048576}
+      MAX_QUERY_LENGTH: ${MAX_QUERY_LENGTH:-50000}
+      # Must not exceed DATABASE_POOL_MAX_SIZE.
+      MAX_CONCURRENT_REQUESTS: ${MAX_CONCURRENT_REQUESTS:-8}
+
+      # --- operations -------------------------------------------------------------
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      # Off by default: SQL text routinely contains data, so logging it turns your log
+      # store into a copy of your database.
+      LOG_SQL: ${LOG_SQL:-false}
+      SHUTDOWN_GRACE_SECONDS: ${SHUTDOWN_GRACE_SECONDS:-10}
+
+    ports:
+      # Behind Dockploy you can drop this entirely and let the proxy reach the container
+      # over the Docker network, which keeps the port off the host.
+      - "${MCP_PORT:-8000}:8000"
+
+    healthcheck:
+      # /health, not /health/ready: this probe decides whether to restart the container,
+      # and restarting never fixes an unreachable database. A load balancer should use
+      # /health/ready, which does verify the database.
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    # Give uvicorn time to finish in-flight queries before SIGKILL. Must exceed
+    # SHUTDOWN_GRACE_SECONDS + QUERY_TIMEOUT_SECONDS.
+    stop_grace_period: 45s
+
+    # --- hardening ---------------------------------------------------------------
+    # The application writes nothing to disk, so the root filesystem is read-only.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+    deploy:
+      resources:
+        limits:
+          # Output is byte-budgeted, so memory use is bounded by the pool size rather
+          # than by result size. 512M is comfortable for the default pool of 10.
+          memory: 512M
+        reservations:
+          memory: 128M
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
