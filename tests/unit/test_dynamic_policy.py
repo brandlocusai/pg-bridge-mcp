@@ -13,8 +13,8 @@ def test_dynamic_policy_switches_with_principal():
     deps = ToolDeps.from_settings(settings, frozenset({Capability.READ, Capability.WRITE}))
 
     # 1. With no principal (e.g. static / default), policy follows settings (read-only)
-    assert deps.policy.read_only is True
-    assert deps.policy.allow_dml is False
+    assert deps.policy.read_only
+    assert not deps.policy.allow_dml
     with pytest.raises(ReadOnlyViolationError):
         validate_statement("INSERT INTO users (name) VALUES ('alice')", deps.policy)
 
@@ -30,15 +30,15 @@ def test_dynamic_policy_switches_with_principal():
         )
     )
     try:
-        assert deps.policy.read_only is False
-        assert deps.policy.allow_dml is True
+        assert not deps.policy.read_only
+        assert deps.policy.allow_dml
         # DML is now permitted!
         parsed = validate_statement("INSERT INTO users (name) VALUES ('alice')", deps.policy)
-        assert parsed.writes is True
+        assert parsed.writes
 
         # Verify UPDATE is also permitted
         parsed_update = validate_statement("UPDATE users SET name = 'bob' WHERE id = 1", deps.policy)
-        assert parsed_update.writes is True
+        assert parsed_update.writes
     finally:
         current_principal.reset(tok)
 
@@ -54,8 +54,8 @@ def test_dynamic_policy_switches_with_principal():
         )
     )
     try:
-        assert deps.policy.read_only is True
-        assert deps.policy.allow_dml is False
+        assert deps.policy.read_only
+        assert not deps.policy.allow_dml
         with pytest.raises(ReadOnlyViolationError):
             validate_statement("INSERT INTO users (name) VALUES ('charlie')", deps.policy)
     finally:

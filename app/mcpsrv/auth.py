@@ -333,12 +333,14 @@ def _extract_client_ip(scope: Scope) -> str | None:
     for header, value in scope.get("headers", []):
         if header.lower() == b"x-forwarded-for":
             try:
-                return value.decode("utf-8").split(",")[0].strip()
+                raw_ip: str = value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else str(value)
+                return str(raw_ip.split(",")[0].strip())
             except Exception:
                 pass
         if header.lower() == b"x-real-ip":
             try:
-                return value.decode("utf-8").strip()
+                raw_ip = value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else str(value)
+                return str(raw_ip.strip())
             except Exception:
                 pass
     client = scope.get("client")
