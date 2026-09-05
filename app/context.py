@@ -42,18 +42,24 @@ class Principal:
     max_result_rows: int = 500
 
 
-@dataclass(frozen=True)
 class ToolDeps:
-    """Everything the tool implementations need, resolved once at startup.
+    """Everything the tool implementations need, resolved dynamically per caller.
 
     Passed explicitly into each register() function rather than read from a module
     global, so a test can build a server with a different policy in the same process.
     """
 
-    settings: Settings
-    policy: SqlPolicy
-    limits: Limits
-    capabilities: frozenset[Capability]
+    def __init__(
+        self,
+        settings: Settings,
+        policy: SqlPolicy,
+        limits: Limits,
+        capabilities: frozenset[Capability],
+    ) -> None:
+        self.settings = settings
+        self._static_policy = policy
+        self.limits = limits
+        self.capabilities = capabilities
 
     @classmethod
     def from_settings(cls, settings: Settings, capabilities: frozenset[Capability]) -> ToolDeps:
@@ -63,6 +69,21 @@ class ToolDeps:
             limits=Limits.from_settings(settings),
             capabilities=capabilities,
         )
+
+    @property
+    def policy(self) -> SqlPolicy:
+        active = current_principal.get()
+        if active is not None:
+            is_read_only = active.read_only
+            schemas = active.allowed_schemas or self.settings.allowed_schema_list
+            return SqlPolicy(
+                read_only=is_read_only,
+                allow_dml=not is_read_only,
+                allow_ddl=self._static_policy.allow_ddl,
+                max_query_length=self._static_policy.max_query_length,
+                allowed_schemas=tuple(schemas or ()),
+            )
+        return self._static_policy
 
     @property
     def allowed_schemas(self) -> tuple[str, ...]:

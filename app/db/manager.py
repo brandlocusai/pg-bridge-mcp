@@ -48,11 +48,18 @@ class MultiTenantDatabaseManager:
     ) -> Database:
         """Gets existing Database instance for connection_id or provisions a new one."""
         now = time.monotonic()
+        pool_key = f"{connection_id}:{'ro' if read_only else 'rw'}"
         async with self._lock:
-            entry = self._pools.get(connection_id)
+            entry = self._pools.get(pool_key)
             if entry is not None:
                 entry.last_accessed = now
                 return entry.db
+
+            # If a pool with an outdated read_only mode exists for this connection, close and replace it
+            opposite_key = f"{connection_id}:{'rw' if read_only else 'ro'}"
+            old_entry = self._pools.pop(opposite_key, None)
+            if old_entry is not None:
+                asyncio.create_task(old_entry.db.close(timeout=5.0))
 
             log.info("provisioning_target_pool", connection_id=connection_id, read_only=read_only)
             db = await Database.create_for_dsn(
@@ -61,7 +68,7 @@ class MultiTenantDatabaseManager:
                 read_only=read_only,
                 statement_timeout_ms=statement_timeout_ms,
             )
-            self._pools[connection_id] = _ManagedPoolEntry(
+            self._pools[pool_key] = _ManagedPoolEntry(
                 db=db,
                 last_accessed=now,
                 connection_id=connection_id,

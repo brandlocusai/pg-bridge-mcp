@@ -97,7 +97,17 @@ def server_instructions(settings: Settings) -> str:
         "  - one statement per call; chained statements are refused",
     ]
 
-    if settings.read_only:
+    is_multi_tenant = bool(settings.platform_database_url.get_secret_value().strip())
+    if is_multi_tenant:
+        lines += [
+            "",
+            "Brandlocus Multi-Tenant Platform Mode: Access permissions (read-only vs. read-write) "
+            "are dynamically governed by your administrator's database connection configuration. "
+            "If your assigned database connection has write access enabled, INSERT, UPDATE, and DELETE "
+            "are accepted via execute_sql, insert_rows, update_rows, and delete_rows. "
+            "If your connection is configured as read-only, write operations are safely blocked.",
+        ]
+    elif settings.read_only:
         lines += [
             "",
             "This server is read-only. INSERT, UPDATE, DELETE and DDL are refused by the "
@@ -147,6 +157,12 @@ def create_mcp_server(
         audit_logger: Optional audit logger for persisting telemetry to Neon.
     """
     capabilities = enabled_capabilities(settings)
+    if db_manager is not None or settings.platform_database_url.get_secret_value().strip():
+        # In Brandlocus multi-tenant platform mode, connections dynamically declare read-only vs read-write.
+        # Register both READ and WRITE capabilities so write tools are available to clients;
+        # individual caller permissions are checked per request by deps.policy and Database.
+        capabilities = capabilities | frozenset({Capability.WRITE})
+
     deps = ToolDeps.from_settings(settings, capabilities)
     redactor = Redactor(settings.redaction_targets())
     translator = ErrorTranslator(redactor)

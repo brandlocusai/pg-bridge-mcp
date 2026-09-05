@@ -241,11 +241,20 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
     limits: Limits = deps.limits
     del limits  # captured via deps; named here for readability of the intent
 
-    write_note = (
-        "This server is read-only: only SELECT statements are accepted."
-        if policy.read_only
-        else "INSERT, UPDATE and DELETE are also accepted."
-    )
+    is_multi_tenant = bool(deps.settings.platform_database_url.get_secret_value().strip())
+    if is_multi_tenant:
+        write_note = (
+            "SELECT is always accepted. INSERT, UPDATE and DELETE are accepted if your "
+            "assigned database connection has write access enabled."
+        )
+        read_only_hint = False
+    else:
+        write_note = (
+            "This server is read-only: only SELECT statements are accepted."
+            if policy.read_only
+            else "INSERT, UPDATE and DELETE are also accepted."
+        )
+        read_only_hint = policy.read_only
 
     @mcp.tool(
         name="execute_sql",
@@ -255,7 +264,7 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
             f"are capped at {max_rows} rows."
         ),
         annotations=ToolAnnotations(
-            read_only_hint=policy.read_only,
+            read_only_hint=read_only_hint,
             destructive_hint=False,
             open_world_hint=False,
         ),

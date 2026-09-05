@@ -27,7 +27,7 @@ from pydantic import Field
 from app.context import AppContext, ToolDeps
 from app.db.pool import Database
 from app.db.results import build_result, parse_command_tag
-from app.exceptions import IdentifierError
+from app.exceptions import IdentifierError, ReadOnlyViolationError
 from app.mcpsrv.errors import ErrorTranslator, error_boundary
 from app.sql.identifiers import column_list, qualified_name, quote_identifier
 from app.tools._shared import db_of, require_columns, require_relation
@@ -217,6 +217,10 @@ async def _run_write(
     table: str,
 ) -> dict[str, Any]:
     """Execute a generated write statement atomically and shape the response."""
+    if deps.policy.read_only:
+        raise ReadOnlyViolationError(
+            "This database connection is configured as read-only. Data modifications (INSERT, UPDATE, DELETE) are not permitted."
+        )
     async with db.write_transaction() as conn:
         prepared = await conn.prepare(sql)
         attributes = prepared.get_attributes()

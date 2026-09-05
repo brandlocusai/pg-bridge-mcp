@@ -96,7 +96,7 @@ class NeonDatabaseTokenVerifier:
         encryption_master_key: str,
         db_manager: MultiTenantDatabaseManager,
         static_verifier: StaticSecretVerifier | None = None,
-        cache_ttl_seconds: float = 60.0,
+        cache_ttl_seconds: float = 20.0,
     ) -> None:
         self._platform_url = platform_database_url
         self._encryption_key = encryption_master_key
