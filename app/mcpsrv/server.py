@@ -35,7 +35,7 @@ from starlette.responses import JSONResponse
 from app.api.health import make_liveness, make_readiness
 from app.config.logging import get_logger
 from app.config.settings import Capability, Settings, enabled_capabilities
-from app.context import AppContext, ToolDeps
+from app.context import AppContext, ToolDeps, current_principal
 from app.db.manager import MultiTenantDatabaseManager
 from app.db.pool import Database
 from app.lifecycle import AppState
@@ -137,6 +137,47 @@ def server_instructions(settings: Settings) -> str:
     return "\n".join(lines)
 
 
+WRITE_TOOLS: frozenset[str] = frozenset({"insert_rows", "update_rows", "delete_rows"})
+
+
+class DynamicMCPServer(MCPServer[Any]):
+    """MCPServer that dynamically adjusts tools/list based on caller's effective read_only policy."""
+
+    def __init__(self, *args: Any, default_read_only: bool = True, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._default_read_only = default_read_only
+
+    async def list_tools(self) -> list[Any]:
+        tools = await super().list_tools()
+        principal = current_principal.get()
+        is_read_only = principal.read_only if principal is not None else self._default_read_only
+        if is_read_only:
+            return [t for t in tools if t.name not in WRITE_TOOLS]
+        return tools
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Any = None,
+    ) -> Any:
+        principal = current_principal.get()
+        is_read_only = principal.read_only if principal is not None else self._default_read_only
+        if is_read_only and name in WRITE_TOOLS:
+            from mcp.types import CallToolResult, TextContent
+
+            return CallToolResult(
+                content=[
+                    TextContent(
+                        type="text",
+                        text=f"Tool '{name}' is not available: current database connection is read-only.",
+                    )
+                ],
+                is_error=True,
+            )
+        return await super().call_tool(name, arguments, context)
+
+
 def create_mcp_server(
     settings: Settings,
     state: AppState,
@@ -206,12 +247,13 @@ def create_mcp_server(
                 await audit_logger.close(timeout=settings.shutdown_grace_seconds)
             log.info("server_stopped")
 
-    mcp = MCPServer(
+    mcp = DynamicMCPServer(
         name="postgres-mcp",
         title="PostgreSQL MCP Server",
         version=VERSION,
         instructions=server_instructions(settings),
         lifespan=lifespan,
+        default_read_only=settings.read_only,
         # Outermost first. Logging wraps the limiter so a rejected request is still
         # recorded with its timing and outcome.
         middleware=[

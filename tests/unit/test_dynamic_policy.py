@@ -60,3 +60,57 @@ def test_dynamic_policy_switches_with_principal():
             validate_statement("INSERT INTO users (name) VALUES ('charlie')", deps.policy)
     finally:
         current_principal.reset(tok_ro)
+
+
+async def test_dynamic_tools_list_filters_write_tools_for_read_only_caller():
+    settings = make_settings(
+        read_only=True,
+        platform_database_url="postgresql://test:test@localhost/test",
+    )
+    from app.lifecycle import AppState
+    from app.mcpsrv.server import create_mcp_server
+
+    mcp = create_mcp_server(settings, AppState(), db_factory=object)
+
+    # 1. When caller principal has read_only=True, write tools are NOT exposed
+    tok_ro = current_principal.set(
+        Principal(
+            kind="developer_token",
+            token_id="tok-ro",
+            user_id="usr-ro",
+            connection_id="conn-ro",
+            read_only=True,
+            allowed_schemas=("public",),
+        )
+    )
+    try:
+        tools = await mcp.list_tools()
+        tool_names = {t.name for t in tools}
+        assert "insert_rows" not in tool_names
+        assert "update_rows" not in tool_names
+        assert "delete_rows" not in tool_names
+        assert "read_table" in tool_names
+        assert "execute_sql" in tool_names
+    finally:
+        current_principal.reset(tok_ro)
+
+    # 2. When caller principal has read_only=False, write tools ARE exposed
+    tok_rw = current_principal.set(
+        Principal(
+            kind="developer_token",
+            token_id="tok-rw",
+            user_id="usr-rw",
+            connection_id="conn-rw",
+            read_only=False,
+            allowed_schemas=("public",),
+        )
+    )
+    try:
+        tools_rw = await mcp.list_tools()
+        tool_names_rw = {t.name for t in tools_rw}
+        assert "insert_rows" in tool_names_rw
+        assert "update_rows" in tool_names_rw
+        assert "delete_rows" in tool_names_rw
+    finally:
+        current_principal.reset(tok_rw)
+
