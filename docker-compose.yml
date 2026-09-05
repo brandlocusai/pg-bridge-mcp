@@ -20,9 +20,14 @@ services:
     restart: unless-stopped
 
     environment:
-      # --- required ---------------------------------------------------------------
-      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
-      MCP_SECRET: ${MCP_SECRET:?MCP_SECRET is required}
+      # --- operational mode -------------------------------------------------------
+      # Mode A: Brandlocus Multi-Tenant Platform Mode (with brandlocus-web control plane)
+      PLATFORM_DATABASE_URL: ${PLATFORM_DATABASE_URL:-}
+      ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:-}
+
+      # Mode B: Standalone Single-Database Mode
+      DATABASE_URL: ${DATABASE_URL:-}
+      MCP_SECRET: ${MCP_SECRET:-}
 
       # --- transport --------------------------------------------------------------
       # 0.0.0.0 is required: a container that binds only to loopback is unreachable
