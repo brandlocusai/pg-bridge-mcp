@@ -26,6 +26,9 @@ dev = [
 [project.scripts]
 postgres-mcp = "app.main:main"
 
+[tool.vercel]
+entrypoint = "app.vercel:app"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
