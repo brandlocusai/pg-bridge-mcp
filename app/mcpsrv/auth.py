@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import inspect
 import json
+import ssl
 import time
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -26,6 +27,14 @@ from app.db.pool import Database
 from app.security.crypto import decrypt_dsn
 
 log = get_logger(__name__)
+
+def _build_ssl_context_for_dsn(dsn: str) -> ssl.SSLContext | None:
+    if "neon.tech" in dsn or "sslmode=require" in dsn:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    return None
 
 _UNAUTHORIZED_BODY = (
     b'{"error":"unauthorized",'
@@ -128,94 +137,105 @@ class NeonDatabaseTokenVerifier:
                     database=cached.db,
                 )
 
-        # Connect to Neon platform DB and lookup developer token + connection
+        # 1. Connect to Neon platform DB and lookup developer token + connection
         try:
-            conn = await asyncpg.connect(self._platform_url, timeout=10.0)
-            try:
-                row = await conn.fetchrow(
-                    """
-                    SELECT 
-                      t.id as token_id, t.user_id, t.connection_id, t.is_revoked, t.expires_at,
-                      t.read_only_override, t.allowed_schemas_override,
-                      c.slug as connection_slug, c.name as connection_name, c.encrypted_dsn,
-                      c.read_only as conn_read_only, c.allowed_schemas as conn_allowed_schemas,
-                      c.statement_timeout_ms, c.max_result_rows, c.max_result_bytes,
-                      c.is_active as conn_active
-                    FROM public.developer_tokens t
-                    JOIN public.database_connections c ON c.id = t.connection_id
-                    WHERE t.token_hash = $1
-                    LIMIT 1
-                    """,
-                    token_hash,
-                )
+            ssl_ctx = _build_ssl_context_for_dsn(self._platform_url)
+            conn = await asyncpg.connect(self._platform_url, timeout=10.0, ssl=ssl_ctx)
+        except Exception as exc:
+            log.error("neon_platform_connect_failed", error=str(exc), exc_type=type(exc).__name__)
+            err_msg = str(exc).replace(" ", "_").replace(":", "_")[:60]
+            return VerificationResult(False, reason=f"platform_db_error_{type(exc).__name__}_{err_msg}")
 
-                if row is None:
-                    return VerificationResult(False, reason="invalid_token")
-
-                if row["is_revoked"] or not row["conn_active"]:
-                    return VerificationResult(False, reason="token_or_connection_revoked")
-
-                if row["expires_at"] and row["expires_at"] < datetime.now(UTC):
-                    return VerificationResult(False, reason="token_expired")
-
-                # Asynchronously touch last_used_at with reference retention
-                task = asyncio.create_task(self._update_last_used(row["token_id"]))
-                self._bg_tasks.add(task)
-                task.add_done_callback(self._bg_tasks.discard)
-
-            finally:
-                await conn.close()
-
-            # Decrypt target connection string
-            decrypted_dsn = decrypt_dsn(row["encrypted_dsn"], self._encryption_key)
-
-            # Determine effective policies
-            read_only = (
-                row["read_only_override"]
-                if row["read_only_override"] is not None
-                else row["conn_read_only"]
+        try:
+            row = await conn.fetchrow(
+                """
+                SELECT 
+                  t.id as token_id, t.user_id, t.connection_id, t.is_revoked, t.expires_at,
+                  t.read_only_override, t.allowed_schemas_override,
+                  c.slug as connection_slug, c.name as connection_name, c.encrypted_dsn,
+                  c.read_only as conn_read_only, c.allowed_schemas as conn_allowed_schemas,
+                  c.statement_timeout_ms, c.max_result_rows, c.max_result_bytes,
+                  c.is_active as conn_active
+                FROM public.developer_tokens t
+                JOIN public.database_connections c ON c.id = t.connection_id
+                WHERE t.token_hash = $1
+                LIMIT 1
+                """,
+                token_hash,
             )
-            raw_schemas = row["allowed_schemas_override"] or row["conn_allowed_schemas"]
-            allowed_schemas = tuple(raw_schemas) if raw_schemas else ("public",)
-            statement_timeout = row["statement_timeout_ms"] or 15000
-            max_rows = row["max_result_rows"] or 500
 
-            # Provision / get database pool
+            if row is None:
+                return VerificationResult(False, reason="invalid_token")
+
+            if row["is_revoked"] or not row["conn_active"]:
+                return VerificationResult(False, reason="token_or_connection_revoked")
+
+            if row["expires_at"] and row["expires_at"] < datetime.now(UTC):
+                return VerificationResult(False, reason="token_expired")
+
+            # Asynchronously touch last_used_at with reference retention
+            task = asyncio.create_task(self._update_last_used(row["token_id"]))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+
+        except Exception as exc:
+            log.error("token_query_failed", error=str(exc), exc_type=type(exc).__name__)
+            err_msg = str(exc).replace(" ", "_").replace(":", "_")[:60]
+            return VerificationResult(False, reason=f"token_query_error_{type(exc).__name__}_{err_msg}")
+        finally:
+            await conn.close()
+
+        # 2. Decrypt target connection string
+        try:
+            decrypted_dsn = decrypt_dsn(row["encrypted_dsn"], self._encryption_key)
+        except Exception as exc:
+            log.error("dsn_decryption_failed", error=str(exc), exc_type=type(exc).__name__)
+            return VerificationResult(False, reason=f"decryption_error_{type(exc).__name__}")
+
+        # 3. Determine effective policies and provision database pool
+        read_only = (
+            row["read_only_override"]
+            if row["read_only_override"] is not None
+            else row["conn_read_only"]
+        )
+        raw_schemas = row["allowed_schemas_override"] or row["conn_allowed_schemas"]
+        allowed_schemas = tuple(raw_schemas) if raw_schemas else ("public",)
+        statement_timeout = row["statement_timeout_ms"] or 15000
+        max_rows = row["max_result_rows"] or 500
+
+        try:
             db = await self._db_manager.get_or_create(
                 str(row["connection_id"]),
                 decrypted_dsn,
                 read_only=read_only,
                 statement_timeout_ms=statement_timeout,
             )
-
-            principal = Principal(
-                kind="developer_token",
-                token_id=str(row["token_id"]),
-                user_id=str(row["user_id"]),
-                connection_id=str(row["connection_id"]),
-                connection_slug=row["connection_slug"],
-                read_only=read_only,
-                allowed_schemas=allowed_schemas,
-                statement_timeout_ms=statement_timeout,
-                max_result_rows=max_rows,
-            )
-
-            async with self._lock:
-                self._cache[token_hash] = _CachedToken(principal, db, now)
-
-            return VerificationResult(True, principal=principal, database=db)
-
         except Exception as exc:
-            log.error(
-                "neon_token_verification_failed",
-                error=str(exc) or repr(exc),
-                exc_type=type(exc).__name__,
-            )
-            return VerificationResult(False, reason=f"verification_service_error_{type(exc).__name__}")
+            log.error("target_pool_failed", error=str(exc), exc_type=type(exc).__name__)
+            err_msg = str(exc).replace(" ", "_").replace(":", "_")[:60]
+            return VerificationResult(False, reason=f"target_db_error_{type(exc).__name__}_{err_msg}")
+
+        principal = Principal(
+            kind="developer_token",
+            token_id=str(row["token_id"]),
+            user_id=str(row["user_id"]),
+            connection_id=str(row["connection_id"]),
+            connection_slug=row["connection_slug"],
+            read_only=read_only,
+            allowed_schemas=allowed_schemas,
+            statement_timeout_ms=statement_timeout,
+            max_result_rows=max_rows,
+        )
+
+        async with self._lock:
+            self._cache[token_hash] = _CachedToken(principal, db, now)
+
+        return VerificationResult(True, principal=principal, database=db)
 
     async def _update_last_used(self, token_id: Any) -> None:
         try:
-            conn = await asyncpg.connect(self._platform_url, timeout=5.0)
+            ssl_ctx = _build_ssl_context_for_dsn(self._platform_url)
+            conn = await asyncpg.connect(self._platform_url, timeout=5.0, ssl=ssl_ctx)
             try:
                 await conn.execute(
                     "UPDATE public.developer_tokens SET last_used_at = NOW() WHERE id = $1",

@@ -254,6 +254,12 @@ class Database:
         if mode == "disable":
             return False
         if mode in ("allow", "prefer"):
+            effective_dsn = self._custom_dsn or settings.database_url.get_secret_value()
+            if "neon.tech" in effective_dsn or "sslmode=require" in effective_dsn:
+                context = ssl.create_default_context()
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                return context
             return None  # let asyncpg/libpq negotiate opportunistically
         if mode == "require":
             # Encrypt, but do not verify: asyncpg needs a context with checks disabled.
