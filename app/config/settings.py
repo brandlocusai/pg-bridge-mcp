@@ -213,8 +213,12 @@ class Settings(BaseSettings):
             )
 
         if self.mcp_auth_enabled:
+            is_platform_mode = bool(
+                self.platform_database_url.get_secret_value().strip()
+                and self.encryption_master_key.get_secret_value().strip()
+            )
             secrets = self.secrets
-            if not secrets:
+            if not secrets and not is_platform_mode:
                 raise ValueError(
                     "MCP_SECRET is required when MCP_AUTH_ENABLED is true. Generate one "
                     "with: python -c \"import secrets; print(secrets.token_urlsafe(48))\""
