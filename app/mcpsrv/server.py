@@ -277,7 +277,7 @@ def _register_health_routes(mcp: MCPServer, state: AppState, settings: Settings)
     here: a container orchestrator cannot present a bearer token. It also means the
     response bodies are public documents — see ``app/api/health.py``.
     """
-    liveness = make_liveness(state)
+    liveness = make_liveness(state, settings)
     readiness = make_readiness(state, settings)
 
     @mcp.custom_route("/health", methods=["GET"])

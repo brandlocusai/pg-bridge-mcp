@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import hmac
 import inspect
+import json
 import time
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -210,7 +211,7 @@ class NeonDatabaseTokenVerifier:
                 error=str(exc) or repr(exc),
                 exc_type=type(exc).__name__,
             )
-            return VerificationResult(False, reason="verification_service_error")
+            return VerificationResult(False, reason=f"verification_service_error_{type(exc).__name__}")
 
     async def _update_last_used(self, token_id: Any) -> None:
         try:
@@ -299,6 +300,13 @@ class BearerAuthMiddleware:
         token: str | None = None,
     ) -> None:
         log.warning("mcp_auth_failed", reason=reason)
+        body = json.dumps(
+            {
+                "error": "unauthorized",
+                "reason": reason,
+                "message": f"This MCP endpoint requires a valid Authorization: Bearer <token> header. (Rejected: {reason})",
+            }
+        ).encode("utf-8")
         await send(
             {
                 "type": "http.response.start",
@@ -309,7 +317,7 @@ class BearerAuthMiddleware:
                 ],
             }
         )
-        await send({"type": "http.response.body", "body": _UNAUTHORIZED_BODY})
+        await send({"type": "http.response.body", "body": body})
 
 
 def _extract_bearer(scope: Scope) -> tuple[str | None, str | None]:

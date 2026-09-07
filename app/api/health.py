@@ -43,7 +43,7 @@ Handler = Callable[[Request], Awaitable[JSONResponse]]
 _PROBE_TIMEOUT_SECONDS = 1.0
 
 
-def make_liveness(state: AppState) -> Handler:
+def make_liveness(state: AppState, settings: Settings | None = None) -> Handler:
     """Build the ``/health`` handler.
 
     Deliberately cannot fail while the process is running: it reports build identity and
@@ -52,11 +52,17 @@ def make_liveness(state: AppState) -> Handler:
     """
 
     async def liveness(_request: Request) -> JSONResponse:
+        is_multi_tenant = bool(
+            settings
+            and settings.platform_database_url.get_secret_value().strip()
+            and settings.encryption_master_key.get_secret_value().strip()
+        )
         return JSONResponse(
             {
                 "status": "healthy",
                 **build_info(),
                 "uptime_seconds": round(state.uptime_seconds, 1),
+                "mode": "multi-tenant" if is_multi_tenant else "standalone",
                 # Surfaced here so a rolling deploy can tell "shutting down" from
                 # "unhealthy" without consulting readiness.
                 "draining": state.draining,
