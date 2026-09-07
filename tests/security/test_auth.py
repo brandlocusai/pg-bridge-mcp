@@ -13,7 +13,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from app.mcpsrv.auth import BearerAuthMiddleware, StaticSecretVerifier
+from app.mcpsrv.auth import BearerAuthMiddleware, StaticSecretVerifier, VerificationResult
 
 pytestmark = pytest.mark.security
 
@@ -125,6 +125,35 @@ def test_401_body_never_contains_the_secret() -> None:
         response = client.post("/mcp", headers={"Authorization": "Bearer nope-nope-nope-nope-nope-nope"})
     assert SECRET not in response.text
     assert "nope" not in response.text
+
+
+def test_token_store_outage_is_503_not_a_misleading_401() -> None:
+    """A valid token must not be reported invalid when its verifier is unavailable."""
+
+    class UnavailableVerifier:
+        def verify(self, _token: str) -> VerificationResult:
+            return VerificationResult(
+                False,
+                reason="platform_database_unavailable",
+                status_code=503,
+            )
+
+    async def endpoint(request: object) -> JSONResponse:
+        return JSONResponse({"reached": True})
+
+    app = Starlette(routes=[Route("/mcp", endpoint=endpoint, methods=["POST"])])
+    app.add_middleware(
+        BearerAuthMiddleware,
+        verifier=UnavailableVerifier(),
+        protected_path="/mcp",
+    )
+    with TestClient(app) as client:
+        response = client.post("/mcp", headers={"Authorization": f"Bearer {SECRET}"})
+
+    assert response.status_code == 503
+    assert response.json()["reason"] == "platform_database_unavailable"
+    assert response.headers["retry-after"] == "5"
+    assert "www-authenticate" not in response.headers
 
 
 @pytest.mark.parametrize("path", ["/health", "/health/ready"])

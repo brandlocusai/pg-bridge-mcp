@@ -43,9 +43,21 @@ _UNAUTHORIZED_BODY = (
 
 
 class VerificationResult:
-    """Outcome of a credential check."""
+    """Outcome of a credential check.
 
-    __slots__ = ("database", "ok", "principal", "reason", "secret_index")
+    A failed authentication attempt and an unavailable token store are intentionally
+    distinct.  Returning 401 for the latter tells MCP clients to discard a perfectly
+    valid developer token, and used to hide production database outages as auth bugs.
+    """
+
+    __slots__ = (
+        "database",
+        "ok",
+        "principal",
+        "reason",
+        "secret_index",
+        "status_code",
+    )
 
     def __init__(
         self,
@@ -55,12 +67,14 @@ class VerificationResult:
         principal: Principal | None = None,
         database: Database | None = None,
         reason: str = "",
+        status_code: int = 401,
     ) -> None:
         self.ok = ok
         self.secret_index = secret_index
         self.principal = principal
         self.database = database
         self.reason = reason
+        self.status_code = status_code
 
 
 class SecretVerifier(Protocol):
@@ -143,8 +157,14 @@ class NeonDatabaseTokenVerifier:
             conn = await asyncpg.connect(self._platform_url, timeout=10.0, ssl=ssl_ctx)
         except Exception as exc:
             log.error("neon_platform_connect_failed", error=str(exc), exc_type=type(exc).__name__)
-            err_msg = str(exc).replace(" ", "_").replace(":", "_")[:60]
-            return VerificationResult(False, reason=f"platform_db_error_{type(exc).__name__}_{err_msg}")
+            # The connection failure is an infrastructure issue, not proof that the
+            # supplied developer token is invalid.  Keep exception details in the
+            # server log, but never expose hostnames or connection errors to callers.
+            return VerificationResult(
+                False,
+                reason="platform_database_unavailable",
+                status_code=503,
+            )
 
         try:
             row = await conn.fetchrow(
@@ -180,8 +200,11 @@ class NeonDatabaseTokenVerifier:
 
         except Exception as exc:
             log.error("token_query_failed", error=str(exc), exc_type=type(exc).__name__)
-            err_msg = str(exc).replace(" ", "_").replace(":", "_")[:60]
-            return VerificationResult(False, reason=f"token_query_error_{type(exc).__name__}_{err_msg}")
+            return VerificationResult(
+                False,
+                reason="platform_database_unavailable",
+                status_code=503,
+            )
         finally:
             await conn.close()
 
@@ -190,7 +213,11 @@ class NeonDatabaseTokenVerifier:
             decrypted_dsn = decrypt_dsn(row["encrypted_dsn"], self._encryption_key)
         except Exception as exc:
             log.error("dsn_decryption_failed", error=str(exc), exc_type=type(exc).__name__)
-            return VerificationResult(False, reason=f"decryption_error_{type(exc).__name__}")
+            return VerificationResult(
+                False,
+                reason="connection_configuration_unavailable",
+                status_code=503,
+            )
 
         # 3. Determine effective policies and provision database pool
         read_only = (
@@ -212,8 +239,11 @@ class NeonDatabaseTokenVerifier:
             )
         except Exception as exc:
             log.error("target_pool_failed", error=str(exc), exc_type=type(exc).__name__)
-            err_msg = str(exc).replace(" ", "_").replace(":", "_")[:60]
-            return VerificationResult(False, reason=f"target_db_error_{type(exc).__name__}_{err_msg}")
+            return VerificationResult(
+                False,
+                reason="target_database_unavailable",
+                status_code=503,
+            )
 
         principal = Principal(
             kind="developer_token",
@@ -284,7 +314,12 @@ class BearerAuthMiddleware:
             result = self._verifier.verify(token)
 
         if not result.ok:
-            await self._reject(scope, send, reason=result.reason, token=token)
+            await self._reject(
+                scope,
+                send,
+                reason=result.reason,
+                status_code=result.status_code,
+            )
             return
 
         scope["postgres_mcp_principal"] = result.principal or {
@@ -317,24 +352,44 @@ class BearerAuthMiddleware:
         send: Send,
         *,
         reason: str,
-        token: str | None = None,
+        status_code: int = 401,
     ) -> None:
         log.warning("mcp_auth_failed", reason=reason)
-        body = json.dumps(
-            {
-                "error": "unauthorized",
-                "reason": reason,
-                "message": f"This MCP endpoint requires a valid Authorization: Bearer <token> header. (Rejected: {reason})",
-            }
-        ).encode("utf-8")
+        if status_code == 401:
+            body = json.dumps(
+                {
+                    "error": "unauthorized",
+                    "reason": reason,
+                    "message": (
+                        "This MCP endpoint requires a valid "
+                        "Authorization: Bearer <token> header."
+                    ),
+                }
+            ).encode("utf-8")
+            headers = [
+                (b"content-type", b"application/json"),
+                (b"www-authenticate", b'Bearer realm="postgres-mcp"'),
+            ]
+        else:
+            body = json.dumps(
+                {
+                    "error": "service_unavailable",
+                    "reason": reason,
+                    "message": (
+                        "The MCP service cannot currently verify this request. "
+                        "Please retry shortly."
+                    ),
+                }
+            ).encode("utf-8")
+            headers = [
+                (b"content-type", b"application/json"),
+                (b"retry-after", b"5"),
+            ]
         await send(
             {
                 "type": "http.response.start",
-                "status": 401,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"www-authenticate", b'Bearer realm="postgres-mcp"'),
-                ],
+                "status": status_code,
+                "headers": headers,
             }
         )
         await send({"type": "http.response.body", "body": body})
@@ -375,4 +430,3 @@ def _extract_client_ip(scope: Scope) -> str | None:
     if client and isinstance(client, (list, tuple)) and len(client) > 0:
         return str(client[0])
     return None
-
