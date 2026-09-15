@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from app.config.logging import get_logger
+from app.db.dsn import dsn_digest
 from app.db.pool import Database
 
 if TYPE_CHECKING:
@@ -36,6 +37,7 @@ class MultiTenantDatabaseManager:
         self._pools: dict[str, _ManagedPoolEntry] = {}
         self._lock = asyncio.Lock()
         self._eviction_task: asyncio.Task[None] | None = None
+        self._closing_tasks: set[asyncio.Task[None]] = set()
         self._closing = False
 
     async def get_or_create(
@@ -48,18 +50,28 @@ class MultiTenantDatabaseManager:
     ) -> Database:
         """Gets existing Database instance for connection_id or provisions a new one."""
         now = time.monotonic()
-        pool_key = f"{connection_id}:{'ro' if read_only else 'rw'}"
+        # The DSN is part of the identity, not just the access mode: rotating credentials
+        # in the control plane must not leave requests served by a pool still holding the
+        # previous ones until idle eviction.
+        pool_key = f"{connection_id}:{'ro' if read_only else 'rw'}:{dsn_digest(dsn)}"
         async with self._lock:
             entry = self._pools.get(pool_key)
             if entry is not None:
                 entry.last_accessed = now
                 return entry.db
 
-            # If a pool with an outdated read_only mode exists for this connection, close and replace it
-            opposite_key = f"{connection_id}:{'rw' if read_only else 'ro'}"
-            old_entry = self._pools.pop(opposite_key, None)
-            if old_entry is not None:
-                asyncio.create_task(old_entry.db.close(timeout=5.0))
+            # Any other pool for this connection is now stale - its mode or its DSN has
+            # been superseded. Close it rather than leaving it to the eviction loop.
+            for stale_key in [
+                key
+                for key, existing in self._pools.items()
+                if existing.connection_id == connection_id and key != pool_key
+            ]:
+                stale = self._pools.pop(stale_key)
+                log.info("replacing_superseded_pool", connection_id=connection_id)
+                task = asyncio.create_task(stale.db.close(timeout=5.0))
+                self._closing_tasks.add(task)
+                task.add_done_callback(self._closing_tasks.discard)
 
             log.info("provisioning_target_pool", connection_id=connection_id, read_only=read_only)
             db = await Database.create_for_dsn(
@@ -87,16 +99,17 @@ class MultiTenantDatabaseManager:
             to_evict: list[str] = []
 
             async with self._lock:
-                for conn_id, entry in list(self._pools.items()):
+                for pool_key, entry in list(self._pools.items()):
                     if now - entry.last_accessed > self._max_idle_seconds:
-                        to_evict.append(conn_id)
+                        to_evict.append(pool_key)
 
-                for conn_id in to_evict:
-                    if conn_id in self._pools:
-                        entry = self._pools.pop(conn_id)
-                        log.info("evicting_idle_pool", connection_id=conn_id)
+                for pool_key in to_evict:
+                    if pool_key in self._pools:
+                        entry = self._pools.pop(pool_key)
+                        log.info("evicting_idle_pool", connection_id=entry.connection_id)
                         t = asyncio.create_task(entry.db.close(timeout=5.0))
-                        t.add_done_callback(lambda _t: None)
+                        self._closing_tasks.add(t)
+                        t.add_done_callback(self._closing_tasks.discard)
 
     async def close_all(self, shutdown_timeout: float = 10.0) -> None:
         """Closes all managed pools gracefully during server shutdown."""

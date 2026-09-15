@@ -22,6 +22,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.config.logging import get_logger
 from app.context import Principal, current_client_ip, current_database, current_principal
+from app.db.dsn import is_postgres_dsn
 from app.db.manager import MultiTenantDatabaseManager
 from app.db.pool import Database
 from app.security.crypto import decrypt_dsn
@@ -216,6 +217,21 @@ class NeonDatabaseTokenVerifier:
             return VerificationResult(
                 False,
                 reason="connection_configuration_unavailable",
+                status_code=503,
+            )
+
+        # A stored value that is not a connection URI cannot be fixed by retrying: the
+        # control plane wrote something else into the vault (a truncated paste, a
+        # browser-autofilled password).  Say so instead of blaming the target database.
+        if not is_postgres_dsn(decrypted_dsn):
+            log.error(
+                "stored_dsn_malformed",
+                connection_id=str(row["connection_id"]),
+                connection_slug=row["connection_slug"],
+            )
+            return VerificationResult(
+                False,
+                reason="connection_configuration_invalid",
                 status_code=503,
             )
 
