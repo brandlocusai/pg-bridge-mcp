@@ -228,7 +228,12 @@ async def explain_impl(
     db: Database, deps: ToolDeps, *, sql: str, analyze: bool
 ) -> dict[str, Any]:
     return await explain(
-        db, sql, policy=deps.policy, analyze=analyze, settings=deps.settings
+        db,
+        sql,
+        policy=deps.policy,
+        analyze=analyze,
+        settings=deps.settings,
+        dangerous_tools_enabled=deps.dangerous_tools_enabled,
     )
 
 
@@ -245,7 +250,9 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
     if is_multi_tenant:
         write_note = (
             "SELECT is always accepted. INSERT, UPDATE and DELETE are accepted if your "
-            "assigned database connection has write access enabled."
+            "assigned database connection has write access enabled; CREATE, ALTER and "
+            "DROP only if it also allows schema changes (DDL). database_info shows "
+            "which apply to you."
         )
         read_only_hint = False
     else:
@@ -446,11 +453,19 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
         async with error_boundary(translator, "explain_query"):
             return await explain_impl(db_of(ctx), deps, sql=sql, analyze=False)
 
-    analyze_note = (
-        "Enabled."
-        if deps.settings.enable_dangerous_tools
-        else "Currently disabled; set ENABLE_DANGEROUS_TOOLS=true to allow it."
-    )
+    # Registered once for every caller, so in platform mode the description cannot
+    # state one connection's setting; it points at where the answer is instead.
+    if is_multi_tenant:
+        analyze_note = (
+            "Available only if your database connection has dangerous tools enabled "
+            "(see database_info)."
+        )
+    else:
+        analyze_note = (
+            "Enabled."
+            if deps.settings.enable_dangerous_tools
+            else "Currently disabled; set ENABLE_DANGEROUS_TOOLS=true to allow it."
+        )
 
     @mcp.tool(
         name="analyze_query",

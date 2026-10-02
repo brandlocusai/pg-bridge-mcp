@@ -109,6 +109,12 @@ class SqlPolicy:
     allowed_schemas: tuple[str, ...] = ()
     allow_system_schemas: bool = False
     """Set only for this server's own catalog introspection, never for user SQL."""
+    platform_managed: bool = False
+    """The rules come from a Brandlocus connection, not this server's environment.
+
+    Changes only what refusals tell the caller to do: a developer behind a platform
+    token cannot set ALLOW_DDL, so naming it would send them after the wrong fix.
+    """
 
     @classmethod
     def from_settings(cls, settings: object) -> SqlPolicy:
@@ -206,6 +212,12 @@ def _parse(sql: str, policy: SqlPolicy) -> ParsedStatement:
 
 def _check_write_allowed(statement: ParsedStatement, policy: SqlPolicy) -> None:
     if policy.read_only:
+        if policy.platform_managed:
+            raise ReadOnlyViolationError(
+                f"this database connection is read-only and {_name(statement)} would "
+                "modify the database. An administrator can switch the connection to "
+                "Read & Write in the Brandlocus dashboard. " + _write_detail(statement)
+            )
         raise ReadOnlyViolationError(
             f"the server is in read-only mode and {_name(statement)} would modify the "
             "database. " + _write_detail(statement)
@@ -223,6 +235,12 @@ def _check_write_allowed(statement: ParsedStatement, policy: SqlPolicy) -> None:
 
     if statement.kind in _DDL_KINDS:
         if not policy.allow_ddl:
+            if policy.platform_managed:
+                raise SqlPolicyError(
+                    f"{_name(statement)} changes the database schema, which is not "
+                    "enabled for this database connection. An administrator can turn on "
+                    "'Allow schema changes (DDL)' for it in the Brandlocus dashboard."
+                )
             raise SqlPolicyError(
                 f"{_name(statement)} changes the database schema, which requires both "
                 "ALLOW_DDL and ENABLE_DANGEROUS_TOOLS to be enabled."

@@ -40,6 +40,13 @@ class Principal:
     allowed_schemas: tuple[str, ...] = ()
     statement_timeout_ms: int = 15000
     max_result_rows: int = 500
+    allow_ddl: bool = False
+    enable_dangerous_tools: bool = False
+
+    @property
+    def ddl_enabled(self) -> bool:
+        """DDL needs a writable connection and both of its switches, like the env flags."""
+        return not self.read_only and self.allow_ddl and self.enable_dangerous_tools
 
 
 class ToolDeps:
@@ -79,9 +86,13 @@ class ToolDeps:
             return SqlPolicy(
                 read_only=is_read_only,
                 allow_dml=not is_read_only,
-                allow_ddl=self._static_policy.allow_ddl,
+                # Per connection, never from the server-wide flags: the dashboard is
+                # where an administrator grants DDL, and the env flags would otherwise
+                # grant it to every writable connection at once, invisibly.
+                allow_ddl=active.ddl_enabled,
                 max_query_length=self._static_policy.max_query_length,
                 allowed_schemas=tuple(schemas or ()),
+                platform_managed=True,
             )
         return self._static_policy
 
@@ -92,6 +103,33 @@ class ToolDeps:
         if active and active.allowed_schemas:
             return active.allowed_schemas
         return self.settings.allowed_schema_list
+
+    # The effective values for the caller, which is what an agent needs to see: in
+    # platform mode the server's own settings say nothing about a developer's connection.
+
+    @property
+    def read_only(self) -> bool:
+        active = current_principal.get()
+        return active.read_only if active is not None else self.settings.read_only
+
+    @property
+    def ddl_enabled(self) -> bool:
+        policy = self.policy
+        return policy.allow_ddl and not policy.read_only
+
+    @property
+    def dangerous_tools_enabled(self) -> bool:
+        active = current_principal.get()
+        if active is not None:
+            return active.enable_dangerous_tools
+        return self.settings.enable_dangerous_tools
+
+    @property
+    def statement_timeout_ms(self) -> int:
+        active = current_principal.get()
+        if active is not None:
+            return active.statement_timeout_ms
+        return self.settings.statement_timeout_ms
 
 
 @dataclass

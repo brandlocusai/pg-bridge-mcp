@@ -13,6 +13,9 @@ database blip into a container restart loop.
 from __future__ import annotations
 
 import enum
+import functools
+import re
+from collections.abc import Iterable
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -179,6 +182,23 @@ class Settings(BaseSettings):
             raise ValueError("DATABASE_URL must start with postgresql:// or postgres://")
         return value
 
+    @field_validator("allowed_schemas")
+    @classmethod
+    def _check_allowed_schemas(cls, value: str) -> str:
+        # The classic paste error: several variables typed onto one line, so the flags
+        # meant to enable DDL land inside the schema list instead. Left alone, that
+        # yields one schema named "public ALLOW_DDL" — every real schema is refused and
+        # the flags stay off — so name the fix rather than start in that state.
+        misplaced = find_misplaced_settings(value.split(","))
+        if misplaced:
+            raise ValueError(
+                "ALLOWED_SCHEMAS must list schema names only, but it also contains "
+                f"{', '.join(misplaced)}, which are separate settings. Set each as its "
+                "own variable, for example ALLOWED_SCHEMAS=public, ALLOW_DDL=true and "
+                "ENABLE_DANGEROUS_TOOLS=true on separate lines."
+            )
+        return value
+
     @field_validator("mcp_path")
     @classmethod
     def _check_path(cls, value: str) -> str:
@@ -301,6 +321,76 @@ def enabled_capabilities(settings: Settings) -> frozenset[Capability]:
         if settings.allow_ddl and settings.enable_dangerous_tools:
             caps.add(Capability.ADMIN)
     return frozenset(caps)
+
+
+@functools.cache
+def _setting_names() -> frozenset[str]:
+    return frozenset(name.upper() for name in Settings.model_fields)
+
+
+def _setting_name(word: str) -> str | None:
+    """The setting a word names, if it is one of this server's variables.
+
+    Deliberately narrow so a real schema is never mistaken for a setting: only this
+    server's own variable names written in upper case (``ALLOW_DDL``), or anything in
+    ``NAME=value`` form. Only the name is returned, never the value, because values
+    such as ``MCP_SECRET=...`` must not reach an error message or a log line.
+    """
+    name, has_value, _ = word.partition("=")
+    if has_value or (name.isupper() and name in _setting_names()):
+        # A bare "=value" has no name to report, and the word itself is the value.
+        return name or "="
+    return None
+
+
+def _words(entry: str) -> list[str]:
+    """Split an allow-list entry into words, keeping ``NAME = value`` as one word.
+
+    Without joining, the value of ``MCP_SECRET = s3cret`` would be a word of its own:
+    kept as a schema name, and shown wherever the allow-list is.
+    """
+    return re.sub(r"\s*=\s*", "=", entry).split()
+
+
+def find_misplaced_settings(entries: Iterable[str]) -> tuple[str, ...]:
+    """Server settings that ended up inside a schema allow-list."""
+    return tuple(
+        name
+        for entry in entries
+        for word in _words(entry)
+        if (name := _setting_name(word)) is not None
+    )
+
+
+def sanitize_schema_list(
+    entries: Iterable[str | None],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Separate real schema names from settings stored in a schema allow-list.
+
+    For allow-lists that come from the control plane, where failing to start is not an
+    option. Returns ``(schemas, ignored)``. Ignored names grant nothing; a setting typed
+    into a schema field is never interpreted as permission.
+
+    An entry is split on whitespace only when it contains a setting, because whitespace
+    is legal in a quoted schema name and splitting every entry would turn one oddly
+    named schema into several unrelated ones.
+    """
+    schemas: list[str] = []
+    ignored: list[str] = []
+    for entry in entries:
+        # A TEXT[] can hold NULL elements; they name nothing.
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        entry = entry.strip()
+        words = _words(entry)
+        names = [_setting_name(word) for word in words]
+        if any(names):
+            ignored.extend(name for name in names if name)
+            candidates = [word for word, name in zip(words, names, strict=True) if not name]
+        else:
+            candidates = [entry]
+        schemas.extend(c for c in candidates if c not in schemas)
+    return tuple(schemas), tuple(ignored)
 
 
 Annotated_Settings = Annotated[Settings, "validated application settings"]

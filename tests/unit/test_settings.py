@@ -10,7 +10,13 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from app.config.settings import Capability, Settings, enabled_capabilities, load_settings
+from app.config.settings import (
+    Capability,
+    Settings,
+    enabled_capabilities,
+    load_settings,
+    sanitize_schema_list,
+)
 from app.exceptions import ConfigurationError
 from tests.conftest import DUMMY_DSN, TEST_SECRET, make_settings
 
@@ -167,6 +173,114 @@ def test_empty_list_settings_yield_empty_tuples() -> None:
     assert settings.allowed_schema_list == ()
     assert settings.allowed_host_list == ()
     assert settings.allowed_origin_list == ()
+
+
+# --- schema allow-list hygiene ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # Exactly what a deployment ended up with: three variables on one line, read as
+        # a single schema named "public ENABLE_DANGEROUS_TOOLS ALLOW_DDL".
+        "public ENABLE_DANGEROUS_TOOLS ALLOW_DDL",
+        "public ENABLE_DANGEROUS_TOOLS=true ALLOW_DDL=true",
+        "public,ALLOW_DDL=true",
+    ],
+)
+def test_settings_pasted_into_allowed_schemas_are_fatal(value: str) -> None:
+    """Starting would refuse every real schema while leaving the flags off."""
+    with pytest.raises(ValidationError, match="separate settings") as excinfo:
+        make_settings(allowed_schemas=value)
+    assert "ALLOW_DDL" in str(excinfo.value)
+
+
+def test_misplaced_setting_error_never_echoes_a_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", DUMMY_DSN)
+    monkeypatch.setenv("MCP_SECRET", TEST_SECRET)
+    monkeypatch.setenv("ALLOWED_SCHEMAS", "public MCP_SECRET=leaked-secret-value")
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_settings()
+
+    message = excinfo.value.message
+    assert "ALLOWED_SCHEMAS" in message
+    assert "MCP_SECRET" in message
+    assert "leaked-secret-value" not in message
+
+
+def test_schema_names_that_resemble_settings_are_still_schemas() -> None:
+    """Only this server's variable names in upper case, or NAME=value, count as settings."""
+    settings = make_settings(allowed_schemas="read_only, allow_ddl, sales eu")
+    assert settings.allowed_schema_list == ("read_only", "allow_ddl", "sales eu")
+
+
+def test_sanitize_recovers_the_schemas_from_a_list_with_settings_in_it() -> None:
+    schemas, ignored = sanitize_schema_list(["public ENABLE_DANGEROUS_TOOLS ALLOW_DDL"])
+    assert schemas == ("public",)
+    assert ignored == ("ENABLE_DANGEROUS_TOOLS", "ALLOW_DDL")
+
+
+def test_sanitize_reports_setting_names_but_never_their_values() -> None:
+    schemas, ignored = sanitize_schema_list(["reporting MCP_SECRET=leaked-secret-value"])
+    assert schemas == ("reporting",)
+    assert ignored == ("MCP_SECRET",)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "reporting MCP_SECRET = leaked-secret-value",
+        "reporting MCP_SECRET= leaked-secret-value",
+        "reporting MCP_SECRET =leaked-secret-value",
+    ],
+)
+def test_sanitize_keeps_a_spaced_value_with_its_setting(entry: str) -> None:
+    """Otherwise the value becomes a schema name, shown wherever the list is."""
+    schemas, ignored = sanitize_schema_list([entry])
+    assert schemas == ("reporting",)
+    assert ignored == ("MCP_SECRET",)
+
+
+@pytest.mark.parametrize("entry", ["reporting =leaked-secret-value", "=leaked-secret-value"])
+def test_sanitize_never_keeps_or_reports_a_value(entry: str) -> None:
+    """Ambiguous input may lose a schema (narrower is safe) but never surfaces a value."""
+    schemas, ignored = sanitize_schema_list([entry])
+    assert "leaked-secret-value" not in " ".join(schemas + ignored)
+
+
+def test_sanitize_skips_null_array_elements() -> None:
+    assert sanitize_schema_list([None, "public"]) == (("public",), ())
+
+
+def test_spaced_setting_in_env_allow_list_is_fatal_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", DUMMY_DSN)
+    monkeypatch.setenv("MCP_SECRET", TEST_SECRET)
+    monkeypatch.setenv("ALLOWED_SCHEMAS", "public MCP_SECRET = leaked-secret-value")
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_settings()
+
+    message = excinfo.value.message
+    assert "MCP_SECRET" in message
+    assert "leaked-secret-value" not in message
+
+
+def test_sanitize_leaves_a_clean_list_alone() -> None:
+    """Whitespace is legal in a quoted schema name, so a clean entry is never split."""
+    schemas, ignored = sanitize_schema_list(["public", " reporting ", "", "sales eu", "public"])
+    assert schemas == ("public", "reporting", "sales eu")
+    assert ignored == ()
+
+
+def test_sanitize_can_leave_nothing() -> None:
+    """The caller decides the fallback; settings alone never become a schema."""
+    assert sanitize_schema_list(["ALLOW_DDL ENABLE_DANGEROUS_TOOLS"]) == (
+        (),
+        ("ALLOW_DDL", "ENABLE_DANGEROUS_TOOLS"),
+    )
 
 
 def test_redaction_targets_include_the_dsn_and_its_password() -> None:

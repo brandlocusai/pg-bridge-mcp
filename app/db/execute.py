@@ -189,6 +189,7 @@ async def explain(
     policy: SqlPolicy,
     analyze: bool = False,
     settings: Settings,
+    dangerous_tools_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Return a structured query plan.
 
@@ -201,11 +202,21 @@ async def explain(
     * ``EXPLAIN ANALYZE`` **bypasses every output limit**, because the rows are consumed
       inside PostgreSQL and never sent to us. A ten-minute analytical query costs exactly
       as much to analyze as to run. Only ``statement_timeout`` bounds it, so it is gated
-      behind ``ENABLE_DANGEROUS_TOOLS``.
+      behind ``ENABLE_DANGEROUS_TOOLS`` (or, for a platform caller, the connection's
+      own dangerous-tools switch, passed as ``dangerous_tools_enabled``).
     """
     statement = validate_read_query(sql, policy)
 
-    if analyze and not settings.enable_dangerous_tools:
+    if dangerous_tools_enabled is None:
+        dangerous_tools_enabled = settings.enable_dangerous_tools
+    if analyze and not dangerous_tools_enabled:
+        if policy.platform_managed:
+            raise FeatureDisabledError(
+                "EXPLAIN ANALYZE actually runs the query, so it is disabled unless "
+                "dangerous tools are enabled for this database connection. An "
+                "administrator can enable them in the Brandlocus dashboard; otherwise "
+                "call explain_query for a plan that does not execute."
+            )
         raise FeatureDisabledError(
             "EXPLAIN ANALYZE actually runs the query, so it is disabled by default. "
             "Set ENABLE_DANGEROUS_TOOLS=true to allow it, or call explain_query for a "

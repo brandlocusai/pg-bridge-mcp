@@ -64,6 +64,28 @@ When used as part of the **Brandlocus Postgre MCP Platform**, `postgre_mcp` acts
    - Acquires or creates an asyncpg connection pool for that specific database using `MultiTenantDatabaseManager`.
    - Pools idle for >15 minutes are automatically evicted to conserve server resources.
 
+### Per-connection permissions
+
+A developer token's permissions come from its database connection in the dashboard, not
+from this server's environment. `READ_ONLY`, `ALLOW_DDL`, `ENABLE_DANGEROUS_TOOLS` and
+`ALLOWED_SCHEMAS` apply only to callers using a static `MCP_SECRET`.
+
+| Dashboard setting | Server equivalent | Allows |
+|---|---|---|
+| Access Mode: Read & Write | `READ_ONLY=false` | `INSERT` / `UPDATE` / `DELETE`, CRUD tools |
+| Allow schema changes (DDL) | `ALLOW_DDL=true` | `CREATE` / `ALTER` / `DROP`. Needs Read & Write and Dangerous tools. |
+| Dangerous tools | `ENABLE_DANGEROUS_TOOLS=true` | `analyze_query` (`EXPLAIN ANALYZE`) |
+| Allowed Schemas | `ALLOWED_SCHEMAS` | Schema names only. Permission names are rejected. |
+
+Changes reach the MCP server within a couple of seconds, with no restart. An agent can
+call `database_info` to see the permissions in force for its token
+(`server_policy.read_only`, `ddl_enabled`, `allowed_schemas`).
+
+If a connection's Allowed Schemas was saved with a setting name in it (for example
+`public ENABLE_DANGEROUS_TOOLS ALLOW_DDL`), the server ignores the setting names, logs
+`allowed_schemas_contains_settings`, and grants nothing from them. Edit the connection
+to clean the list up and use the switches instead.
+
 ### Environment variables for Brandlocus mode:
 ```env
 # Neon platform database containing platform_profiles, database_connections, developer_tokens
@@ -515,9 +537,12 @@ The server runs in one of two modes depending on which variables are provided:
 | Variable | Default | Description |
 |---|---|---|
 | `READ_ONLY` | `true` | `false` enables writes and the CRUD tools |
-| `ALLOWED_SCHEMAS` | *(all non-system)* | Comma-separated schema allow-list |
+| `ALLOWED_SCHEMAS` | *(all non-system)* | Comma-separated schema allow-list. Schema names only: startup fails if a setting such as `ALLOW_DDL` is typed into it. |
 | `ALLOW_DDL` | `false` | Permit DDL. Requires `ENABLE_DANGEROUS_TOOLS` too. |
 | `ENABLE_DANGEROUS_TOOLS` | `false` | Enables `EXPLAIN ANALYZE` and, with `ALLOW_DDL`, DDL |
+
+In Brandlocus mode these govern only `MCP_SECRET` callers; developer tokens use their
+connection's settings (see [Per-connection permissions](#per-connection-permissions)).
 
 ### Transport
 

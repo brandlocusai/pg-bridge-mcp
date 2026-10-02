@@ -20,18 +20,24 @@ READ_ONLY_TOOL = ToolAnnotations(read_only_hint=True, destructive_hint=False, op
 async def database_info_impl(db: Database, deps: ToolDeps) -> dict[str, Any]:
     """Database identity, size and the effective session settings.
 
-    The server's own policy is included alongside the database facts so an agent can see
-    in one call why a write might be refused, rather than discovering it by attempting
-    one.
+    The policy in force for *this caller* is included alongside the database facts so an
+    agent can see in one call why a write might be refused, rather than discovering it
+    by attempting one. For a platform developer token that is the connection's policy;
+    reporting the server's own environment there would claim read-only for a connection
+    the administrator made writable.
     """
     sql, params = catalog_metadata.database_info()
     info = await fetch_one(db, sql, params) or {}
     info["server_policy"] = {
-        "read_only": deps.settings.read_only,
+        "policy_source": (
+            "database_connection" if deps.policy.platform_managed else "server_environment"
+        ),
+        "read_only": deps.read_only,
+        "ddl_enabled": deps.ddl_enabled,
         "max_result_rows": deps.settings.max_result_rows,
-        "statement_timeout_ms": deps.settings.statement_timeout_ms,
+        "statement_timeout_ms": deps.statement_timeout_ms,
         "allowed_schemas": list(deps.allowed_schemas) or "all non-system schemas",
-        "dangerous_tools_enabled": deps.settings.enable_dangerous_tools,
+        "dangerous_tools_enabled": deps.dangerous_tools_enabled,
     }
     info["pools"] = db.stats()
     return info

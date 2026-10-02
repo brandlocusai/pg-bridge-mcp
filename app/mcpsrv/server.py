@@ -105,7 +105,10 @@ def server_instructions(settings: Settings) -> str:
             "are dynamically governed by your administrator's database connection configuration. "
             "If your assigned database connection has write access enabled, INSERT, UPDATE, and DELETE "
             "are accepted via execute_sql, insert_rows, update_rows, and delete_rows. "
-            "If your connection is configured as read-only, write operations are safely blocked.",
+            "CREATE, ALTER and DROP are accepted only if the connection also allows schema "
+            "changes (DDL). If your connection is configured as read-only, write operations "
+            "are safely blocked. Call database_info to see your connection's effective "
+            "permissions (read_only, ddl_enabled, allowed_schemas) before attempting writes.",
         ]
     elif settings.read_only:
         lines += [
@@ -122,7 +125,9 @@ def server_instructions(settings: Settings) -> str:
             "unscoped UPDATE or DELETE unless all_rows=true is passed on purpose.",
         ]
 
-    if settings.allowed_schema_list:
+    # In platform mode ALLOWED_SCHEMAS covers only static-secret callers; a developer's
+    # schemas come from their connection, so naming the server's list would mislead.
+    if settings.allowed_schema_list and not is_multi_tenant:
         lines += [
             "",
             f"Only these schemas are accessible: {', '.join(settings.allowed_schema_list)}.",

@@ -21,6 +21,7 @@ import asyncpg
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.config.logging import get_logger
+from app.config.settings import sanitize_schema_list
 from app.context import Principal, current_client_ip, current_database, current_principal
 from app.db.dsn import is_postgres_dsn
 from app.db.manager import MultiTenantDatabaseManager
@@ -131,6 +132,9 @@ class NeonDatabaseTokenVerifier:
         self._cache: dict[str, _CachedToken] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._lock = asyncio.Lock()
+        # Misconfigurations already reported, so a bad allow-list is logged once rather
+        # than on every cache refresh for as long as it stays unfixed.
+        self._reported_schema_settings: set[tuple[str, tuple[str, ...]]] = set()
 
     async def verify(self, token: str) -> VerificationResult:
         # Check static secret fallback first
@@ -176,7 +180,13 @@ class NeonDatabaseTokenVerifier:
                   c.slug as connection_slug, c.name as connection_name, c.encrypted_dsn,
                   c.read_only as conn_read_only, c.allowed_schemas as conn_allowed_schemas,
                   c.statement_timeout_ms, c.max_result_rows, c.max_result_bytes,
-                  c.is_active as conn_active
+                  c.is_active as conn_active,
+                  -- Read through to_jsonb so a control plane that has not yet added
+                  -- these columns yields NULL (no permission) instead of failing every
+                  -- token lookup with "column does not exist".
+                  (to_jsonb(c) ->> 'allow_ddl')::boolean as conn_allow_ddl,
+                  (to_jsonb(c) ->> 'enable_dangerous_tools')::boolean
+                    as conn_enable_dangerous_tools
                 FROM public.developer_tokens t
                 JOIN public.database_connections c ON c.id = t.connection_id
                 WHERE t.token_hash = $1
@@ -241,8 +251,15 @@ class NeonDatabaseTokenVerifier:
             if row["read_only_override"] is not None
             else row["conn_read_only"]
         )
-        raw_schemas = row["allowed_schemas_override"] or row["conn_allowed_schemas"]
-        allowed_schemas = tuple(raw_schemas) if raw_schemas else ("public",)
+        # Sanitized separately: an override left empty once its setting names are dropped
+        # means "inherit", so it must fall back to the connection's list, never straight
+        # to public, which the connection may not allow at all.
+        override, ignored_override = sanitize_schema_list(row["allowed_schemas_override"] or ())
+        inherited, ignored_inherited = sanitize_schema_list(row["conn_allowed_schemas"] or ())
+        ignored = ignored_override + ignored_inherited
+        if ignored:
+            self._report_schema_settings(row, ignored)
+        allowed_schemas = override or inherited or ("public",)
         statement_timeout = row["statement_timeout_ms"] or 15000
         max_rows = row["max_result_rows"] or 500
 
@@ -271,12 +288,37 @@ class NeonDatabaseTokenVerifier:
             allowed_schemas=allowed_schemas,
             statement_timeout_ms=statement_timeout,
             max_result_rows=max_rows,
+            allow_ddl=bool(row["conn_allow_ddl"]),
+            enable_dangerous_tools=bool(row["conn_enable_dangerous_tools"]),
         )
 
         async with self._lock:
             self._cache[token_hash] = _CachedToken(principal, db, now)
 
         return VerificationResult(True, principal=principal, database=db)
+
+    def _report_schema_settings(self, row: Any, ignored: tuple[str, ...]) -> None:
+        """Log setting names found in a connection's schema allow-list, once each.
+
+        They are dropped rather than refused: rejecting the token would take the
+        connection down over a typo, while keeping them as one schema name refuses every
+        real schema. Neither name grants anything here; the connection's own toggles do.
+        """
+        key = (str(row["connection_id"]), ignored)
+        if key in self._reported_schema_settings:
+            return
+        self._reported_schema_settings.add(key)
+        log.warning(
+            "allowed_schemas_contains_settings",
+            connection_id=str(row["connection_id"]),
+            connection_slug=row["connection_slug"],
+            ignored=list(ignored),
+            detail=(
+                "these are server settings, not schema names, and were ignored. Remove "
+                "them from the connection's Allowed Schemas in the dashboard and use the "
+                "connection's permission toggles instead."
+            ),
+        )
 
     async def _update_last_used(self, token_id: Any) -> None:
         try:
