@@ -88,6 +88,9 @@ ignore = [
 "app/tools/crud.py" = ["S608"]
 "app/db/backups.py" = ["S608"]
 "app/db/deletes.py" = ["S608"]
+# The platform migration store interpolates only its table name, validated as a plain
+# schema.table at construction; every value is bound.
+"app/platform/migrations.py" = ["S608"]
 
 [tool.mypy]
 python_version = "3.12"

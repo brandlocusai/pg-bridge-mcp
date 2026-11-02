@@ -179,6 +179,8 @@ Enter your Super Admin email and password.
    - **Read-Only Guard**: on by default (strongly recommended for AI safety). Turning it off
      allows `INSERT`/`UPDATE`/`DELETE`, transactions and managed backups.
    - **Allow schema changes (DDL)** and **Dangerous tools**: off by default.
+   - **Allow reviewed migrations**: off by default. Lets agents propose migration files for
+     you to approve on the **Migrations** page (see below). Needs Read & Write.
    - **Statement Timeout (ms)** and **Max Result Rows**: per-query limits.
    - **Max per-call timeout (ms)**: how long a single write may ask to run. Leave blank to
      allow no more than the statement timeout.
@@ -339,6 +341,23 @@ Administrators can monitor AI agent interactions in real time:
    - Execution duration, rows returned or affected, and status: `success`, `policy_violation`
      (refused by the SQL guard before reaching the database), `timeout`, or `error`, with the
      error code (for example `schema_not_allowed` or `undefined_table`).
+
+### Reviewing agent migrations
+
+On a connection with **Allow reviewed migrations** on, an agent can call
+`propose_migration` with a migration file. The MCP server checks it, runs it against the
+database and rolls it back, and stores it for review. Nothing changes until you approve:
+
+1. Open **Migrations** (`/migrations`). Pending migrations are listed first.
+2. Expand one to read the SQL, the server's warnings (code inside functions and DO blocks
+   is not analysed by the server, so read it) and the dry-run report.
+3. **Approve this text** or **Reject**, with an optional note. Approval covers exactly the
+   text shown; if it changes, it needs a new review.
+4. The agent then calls `apply_migration`, which runs it once, in one transaction, and the
+   page shows it as `applied` or `failed`.
+
+GRANT/REVOKE, role, system, default-privilege and ownership changes are refused even in an
+approved migration.
 
 ---
 

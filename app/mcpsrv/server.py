@@ -41,7 +41,7 @@ from app.config.settings import Capability, Settings, enabled_capabilities
 from app.context import AppContext, Principal, ToolDeps, current_principal
 from app.db.manager import MultiTenantDatabaseManager
 from app.db.pool import Database
-from app.exceptions import ReadOnlyViolationError
+from app.exceptions import FeatureDisabledError, ReadOnlyViolationError
 from app.lifecycle import AppState
 from app.mcpsrv.auth import BearerAuthMiddleware, NeonDatabaseTokenVerifier, StaticSecretVerifier
 from app.mcpsrv.errors import ErrorTranslator, error_payload
@@ -52,9 +52,11 @@ from app.mcpsrv.middleware import (
 )
 from app.observability.audit import PlatformAuditLogger
 from app.observability.redact import Redactor
+from app.platform.migrations import MigrationStore
 from app.sql.policy import ddl_summary
 from app.tools import backups as backup_tools
-from app.tools import crud, database, diagnostics, query, schema, transaction
+from app.tools import crud, database, diagnostics, migrations, query, schema, transaction
+from app.tools.migrations import MIGRATION_TOOLS
 from app.version import VERSION
 
 log = get_logger(__name__)
@@ -73,6 +75,9 @@ REGISTRARS: tuple[tuple[Capability, Registrar], ...] = (
     (Capability.WRITE, crud.register),
     (Capability.WRITE, transaction.register),
     (Capability.WRITE, backup_tools.register),
+    # Registered only in platform mode (it needs the control plane to review in), and
+    # listed only for connections with reviewed migrations switched on.
+    (Capability.WRITE, migrations.register),
 )
 
 
@@ -148,6 +153,16 @@ def server_instructions(settings: Settings, deps: ToolDeps | None = None) -> str
             "  - a table you create in a schema an HTTP API serves (e.g. Supabase's public) "
             "gets row level security enabled automatically; the response says so.",
         ]
+        if principal is not None and principal.migrations_enabled:
+            lines += [
+                "",
+                "Reviewed migrations are enabled. For changes the SQL guard refuses "
+                "(functions, policies, DO blocks, extensions): propose_migration(name, sql) "
+                "checks and dry-runs the whole file, then an administrator reviews it in the "
+                "dashboard; after approval, apply_migration(migration_id) runs it exactly as "
+                "approved, in one transaction. GRANT/REVOKE, roles, ALTER SYSTEM, default "
+                "privileges, ownership, COPY and transaction control are refused even there.",
+            ]
         if ddl["enabled"]:
             alter_forms = cast("list[str]", ddl["alter"])
             lines += [
@@ -230,19 +245,30 @@ WRITE_TOOLS: frozenset[str] = frozenset(
 
 
 class DynamicMCPServer(MCPServer[Any]):
-    """MCPServer whose tools/list follows the caller's effective read_only policy."""
+    """MCPServer whose tools/list follows the caller's effective permissions.
+
+    Write tools are hidden from read-only callers; the reviewed-migration tools from any
+    caller whose connection does not have them switched on.
+    """
 
     def __init__(self, *args: Any, default_read_only: bool = True, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._default_read_only = default_read_only
 
-    async def list_tools(self) -> list[Any]:
-        tools = await super().list_tools()
+    def _hidden(self) -> frozenset[str]:
         principal = current_principal.get()
         is_read_only = principal.read_only if principal is not None else self._default_read_only
+        hidden: set[str] = set()
         if is_read_only:
-            return [t for t in tools if t.name not in WRITE_TOOLS]
-        return tools
+            hidden |= WRITE_TOOLS
+        if principal is None or not principal.migrations_enabled:
+            hidden |= MIGRATION_TOOLS
+        return frozenset(hidden)
+
+    async def list_tools(self) -> list[Any]:
+        tools = await super().list_tools()
+        hidden = self._hidden()
+        return [t for t in tools if t.name not in hidden]
 
     async def call_tool(
         self,
@@ -250,15 +276,20 @@ class DynamicMCPServer(MCPServer[Any]):
         arguments: dict[str, Any],
         context: Any = None,
     ) -> Any:
-        principal = current_principal.get()
-        is_read_only = principal.read_only if principal is not None else self._default_read_only
-        if is_read_only and name in WRITE_TOOLS:
+        if name in self._hidden():
             from mcp.types import CallToolResult, TextContent
 
-            payload = error_payload(
-                ReadOnlyViolationError.code,
-                f"Tool '{name}' is not available: this database connection is read-only.",
-            )
+            if name in MIGRATION_TOOLS and name not in WRITE_TOOLS:
+                payload = error_payload(
+                    FeatureDisabledError.code,
+                    f"Tool '{name}' is not available: reviewed migrations are not enabled "
+                    "for this database connection.",
+                )
+            else:
+                payload = error_payload(
+                    ReadOnlyViolationError.code,
+                    f"Tool '{name}' is not available: this database connection is read-only.",
+                )
             return CallToolResult(
                 content=[TextContent(type="text", text=json.dumps(payload))],
                 is_error=True,
@@ -274,6 +305,7 @@ def create_mcp_server(
     db_manager: MultiTenantDatabaseManager | None = None,
     audit_logger: PlatformAuditLogger | None = None,
     subscriptions: SubscriptionBus | None = None,
+    migration_store: MigrationStore | None = None,
 ) -> MCPServer:
     """Build the MCP server: lifespan, middleware, and the enabled tools.
 
@@ -288,6 +320,9 @@ def create_mcp_server(
         audit_logger: Optional audit logger for persisting telemetry to Neon.
         subscriptions: The bus ``tools/list_changed`` events travel on to 2026-07-28
             clients. Shared with the token verifier, which publishes permission changes.
+        migration_store: Where reviewed migrations are proposed and approved. Defaults to
+            the platform database's ``mcp_migrations`` in platform mode; tests pass their
+            own.
     """
     bus = subscriptions if subscriptions is not None else InMemorySubscriptionBus()
     capabilities = enabled_capabilities(settings)
@@ -298,6 +333,10 @@ def create_mcp_server(
         capabilities = capabilities | frozenset({Capability.WRITE})
 
     deps = ToolDeps.from_settings(settings, capabilities)
+    platform_url = settings.platform_database_url.get_secret_value().strip()
+    if migration_store is None and platform_url:
+        migration_store = MigrationStore(platform_url)
+    deps.migration_store = migration_store
     redactor = Redactor(settings.redaction_targets())
     translator = ErrorTranslator(redactor)
 

@@ -56,6 +56,12 @@ async def database_info_impl(db: Database, deps: ToolDeps) -> dict[str, Any]:
         # Schemas an HTTP API serves; tables created there get row level security.
         "api_exposure": api.to_dict(),
     }
+    if principal is not None:
+        info["server_policy"]["reviewed_migrations"] = {
+            "enabled": principal.migrations_enabled,
+            "workflow": "propose_migration -> an administrator approves in the dashboard "
+            "-> apply_migration",
+        }
     stats = db.stats()
     modes = db.pool_modes()
     info["pools"] = {name: {**modes.get(name, {}), **counters} for name, counters in stats.items()}

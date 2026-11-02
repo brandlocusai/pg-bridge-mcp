@@ -411,6 +411,21 @@ def _check_schema_target(statement: ParsedStatement, schema: str, policy: SqlPol
         )
 
 
+def check_migration_statement(statement: ParsedStatement, policy: SqlPolicy) -> None:
+    """The schema and function rules, for a statement in an approved migration.
+
+    Deliberately not the statement-kind allow-list: a migration needs forms agent SQL is
+    refused (ALTER FUNCTION, ALTER TYPE ... ADD VALUE), and a person approved this exact
+    text. What still holds is where it may act - allowed schemas, never system schemas
+    for writes, never the backup schema - and which functions it may call. The floor in
+    ``app/sql/migration.py`` covers the statements no approval lifts.
+    """
+    _check_functions(statement)
+    _check_schemas(statement, policy)
+    for schema in statement.schema_targets:
+        _check_schema_target(statement, schema, policy)
+
+
 def _reserved_message(schema: str) -> str:
     return (
         f"{schema} holds this server's managed backups and is not reachable from SQL. "

@@ -22,7 +22,7 @@ Target PostgreSQL Database(s) (Dynamic per developer)
 ```
 
 - **Dual Operating Modes**: Brandlocus Multi-Tenant (Next.js control plane + Neon) or Standalone (single DSN).
-- **32 tools** for schema introspection, querying, query analysis, CRUD, safe multi-statement writes with managed backups, and diagnostics.
+- **32 tools** for schema introspection, querying, query analysis, CRUD, safe multi-statement writes with managed backups, and diagnostics; 35 with [reviewed migrations](#reviewed-migrations).
 - **Read-only by default**, enforced in four independent layers.
 - **Streamable HTTP** transport at `/mcp`, compatible with Claude Desktop, Cursor, Windsurf, VS Code / Cline.
 - **Dynamic & Bearer-token auth**: SHA-256 hashed developer tokens or static secrets.
@@ -78,6 +78,7 @@ from this server's environment. `READ_ONLY`, `ALLOW_DDL`, `ENABLE_DANGEROUS_TOOL
 | Allowed Schemas | `ALLOWED_SCHEMAS` | Schema names only. Permission names are rejected. Also limits which schemas DDL may create or drop. |
 | Max per-call timeout (ms) | `MAX_STATEMENT_TIMEOUT_MS` | The most a write call's `statement_timeout_ms` may ask for. Blank: no more than Statement Timeout. |
 | API-exposed schemas | `API_EXPOSED_SCHEMAS` | Schemas an HTTP API (Supabase/PostgREST) serves; tables created there get row level security. Blank: detect. |
+| Allow reviewed migrations | *(platform only)* | `propose_migration` / `apply_migration` / `list_migrations`: migration files an admin approves on the Migrations page ([Reviewed migrations](#reviewed-migrations)). Needs Read & Write. |
 
 Changes reach the MCP server within a couple of seconds, with no restart. An agent can
 call `database_info` to see the permissions in force for its token
@@ -422,6 +423,17 @@ becomes SQL syntax. Every write tool, and `execute_sql` for writes, accepts an o
 
 See [Safe writes](#safe-writes) for how they behave.
 
+### Reviewed migrations (Brandlocus mode, when the connection allows them)
+
+| Tool | Purpose |
+|---|---|
+| `propose_migration` | Submit a migration file. Checked, dry-run against the database, stored for an administrator's review |
+| `apply_migration` | Run an approved migration exactly as approved, in one transaction |
+| `list_migrations` | This connection's migrations and their review status |
+
+Listed only for connections with **Allow reviewed migrations** on. See
+[Reviewed migrations](#reviewed-migrations).
+
 ### Metadata and diagnostics
 
 | Tool | Purpose |
@@ -543,6 +555,58 @@ Every write tool is audited with its outcome and row count (see [Logging](#loggi
 Brandlocus mode `mcp_audit_logs.details` also records dry run or commit, per-statement
 counts, batches, and the backup name; `sql_fingerprint` starts with `DRY RUN:` or
 `COMMIT:` for transactions.
+
+---
+
+## Reviewed migrations
+
+The SQL guard refuses what it cannot analyse: function bodies, policies, `DO` blocks,
+extensions — what real migration files are made of. Reviewed migrations are the one path
+for those, and the control is a person. Brandlocus mode only; per connection, behind the
+**Allow reviewed migrations** switch (which needs Read & Write).
+
+1. **Propose.** `propose_migration(name, sql)` splits the file into statements with a
+   lexer that understands quotes, `$$` bodies and nested comments, checks every top-level
+   statement against the floor below, then **dry-runs the whole file** against the
+   database (executes, rolls back). Only a file that applies cleanly is stored, in the
+   platform database's `mcp_migrations`, bound to the SHA-256 of its exact text. The
+   response gives the migration id, the dry-run report and warnings.
+2. **Review.** An administrator opens **Migrations** in the dashboard, reads the SQL, the
+   server's warnings and the dry-run report, and approves or rejects. Approving sends the
+   hash of the text on screen; it only succeeds while the stored text still has it.
+3. **Apply.** `apply_migration(migration_id)` claims the migration — approved, its stored
+   text still hashing to the approved hash, not already claimed — re-checks it against
+   the floor and the connection's current schemas, and runs every statement in **one
+   transaction** on the write pool. A failure rolls everything back. The outcome
+   (`applied` or `failed`, with the failing statement and SQLSTATE, never the raw message)
+   is recorded and shown in the dashboard.
+
+Statements are sent one at a time over the extended protocol, so the file never reaches
+`conn.execute()`. New tables in [API-exposed schemas](#supabase-and-other-http-apis) get
+row level security as with any other DDL; a later statement in the same file can turn it
+off again.
+
+**The floor — refused even when approved:** `GRANT`, `REVOKE`; creating, altering or
+dropping roles and users (and user mappings); `ALTER SYSTEM`; `ALTER DEFAULT PRIVILEGES`;
+`OWNER TO`, `REASSIGN OWNED`, `DROP OWNED`; `CREATE`/`ALTER`/`DROP DATABASE` or
+`TABLESPACE`; `COPY`; `TRUNCATE`; `SET ROLE`, `SET SESSION AUTHORIZATION`, `RESET`, and
+`SET` of anything but a short safe list (`search_path`, `check_function_bodies`,
+`client_min_messages`, …; timeouts come from `statement_timeout_ms`); transaction
+control; `VACUUM`, `REINDEX`, `CLUSTER`, `LISTEN`, `LOAD`; anything `CONCURRENTLY` (it
+cannot run in a transaction); `CREATE LANGUAGE`; functions or `DO` blocks in untrusted
+languages (`c`, `plpython3u`, `plperlu`, …); extensions that reach outside the database
+(`dblink`, `postgres_fdw`, `file_fdw`, `adminpack`, untrusted languages); psql
+meta-commands; any mention of the managed backup schema. Statements sqlglot can parse
+also keep the connection's schema allow-list and the function deny-list.
+
+**Warnings for the reviewer** — what the floor cannot see into: `DO` blocks;
+`SECURITY DEFINER` functions; bodies that mention `EXECUTE`, `GRANT`, `REVOKE`,
+`ALTER ROLE`, `SET ROLE`, `COPY`, `dblink` or file functions; drops of tables, schemas,
+views, types and columns; `UPDATE`/`DELETE` without `WHERE`; `DISABLE ROW LEVEL
+SECURITY`.
+
+Applied migrations are not written to a migration tool's own history (for example
+Supabase's `supabase_migrations.schema_migrations`); keep the file in your repository too.
 
 ---
 
@@ -945,8 +1009,8 @@ worse than failing.
 | Directory | Needs a database? | Covers |
 |---|---|---|
 | `tests/unit` | No | Settings, result serialization, error mapping and `retryable`, tool surface, SDK contract, per-caller instructions and `tools/list_changed` over HTTP, audit outcomes |
-| `tests/security` | No | SQL policy corpus (including the DDL allow-list and catalog rule), identifier quoting, auth, secret redaction, HTTP transport |
-| `tests/integration` | Yes | Read-only enforcement, catalog queries, CRUD, DDL, timeouts, full MCP protocol, unnamed-statement regression, guards behind PgBouncer, transactions and dry runs, managed backups and restore, RLS on Supabase-style API schemas (`anon`/`authenticated` with default privileges) |
+| `tests/security` | No | SQL policy corpus (including the DDL allow-list and catalog rule), the migration splitter and floor, identifier quoting, auth, secret redaction, HTTP transport |
+| `tests/integration` | Yes | Read-only enforcement, catalog queries, CRUD, DDL, timeouts, full MCP protocol, unnamed-statement regression, guards behind PgBouncer, transactions and dry runs, managed backups and restore, RLS on Supabase-style API schemas (`anon`/`authenticated` with default privileges), reviewed migrations from proposal to apply |
 
 Around 85% of the suite runs with no database, which is deliberate: the SQL policy and
 result layers are pure, so the entire security corpus runs in under a second.
@@ -981,7 +1045,10 @@ app/
   catalog/                 pg_catalog queries, as (sql, params)
   context.py               AppContext, ToolDeps, multi-tenancy seam
   lifecycle.py             AppState for health probes and draining
-  tools/                   the 32 tools, as thin adapters
+  sql/migration.py         migration splitter, the floor, reviewer warnings  (pure)
+  db/migration.py          running a reviewed migration in one transaction
+  platform/                the Brandlocus platform DB: migration proposals and approvals
+  tools/                   the 35 tools, as thin adapters
   mcpsrv/server.py         composition root
   mcpsrv/auth.py           bearer middleware
   mcpsrv/middleware.py     request logging and audit outcome, per-caller instructions
@@ -1058,6 +1125,10 @@ don't have.
   dependants up to three levels, along a tree of distinct tables; anything else is
   refused with a pointer to `backup_query`. Rows whose reference is set to NULL are
   reported, not copied.
+- **A reviewed migration's bodies are checked by a person, not the server.** The floor
+  holds for every top-level statement, but code inside functions and `DO` blocks is
+  flagged, not refused. A migration interrupted after its database commit but before the
+  platform records it shows as `applying`; check the database before re-proposing.
 - **Row level security on new tables covers tables only.** A view or materialized view in
   an API-exposed schema gets a warning, not a fix. Policies are not created: with RLS on
   and no policy, the API roles see nothing until someone writes one.

@@ -326,6 +326,10 @@ def _extract_sql_fingerprint(tool_name: str | None, params: Any) -> str | None:
     elif tool_name == "backup_query":
         sql = args.get("sql")
         return f"BACKUP_QUERY: {str(sql).strip()}"[:1000] if sql else "BACKUP_QUERY"
+    elif tool_name == "propose_migration":
+        return f"PROPOSE_MIGRATION {args.get('name', '?')}"[:1000]
+    elif tool_name == "apply_migration":
+        return f"APPLY_MIGRATION {args.get('migration_id', '?')}"
     elif tool_name == "restore_backup":
         mode = " (dry run)" if args.get("dry_run") is True else ""
         return f"RESTORE_BACKUP {args.get('name', '?')}{mode}"
@@ -414,6 +418,13 @@ def audit_details(result: Any) -> dict[str, Any] | None:
             for r in payload["restored"]
             if isinstance(r, dict)
         ]
+    migration = payload.get("migration")
+    if isinstance(migration, dict) and "id" in migration:
+        details["migration"] = {
+            k: migration[k] for k in ("id", "name", "status", "sql_sha256") if k in migration
+        }
+    if isinstance(payload.get("sql_sha256"), str):
+        details.setdefault("migration", {})["sql_sha256"] = payload["sql_sha256"]
     exposure = payload.get("api_exposure")
     if isinstance(exposure, list) and exposure:
         details["api_exposure"] = [

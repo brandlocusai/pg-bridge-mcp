@@ -287,3 +287,54 @@ async def test_the_verifier_reports_an_admin_change_exactly_once(
 
     assert len(changes) == 1
     assert changes[0].read_only is False
+
+
+# --- reviewed migrations: listed only where switched on ---------------------------------
+
+MIGRATION_TOOLS = {"propose_migration", "apply_migration", "list_migrations"}
+
+
+async def test_migration_tools_are_listed_only_for_connections_that_allow_them() -> None:
+    from app.platform.migrations import MigrationStore
+
+    mcp = create_mcp_server(
+        make_settings(**PLATFORM),
+        AppState(),
+        db_factory=object,
+        migration_store=MigrationStore(PLATFORM["platform_database_url"]),
+    )
+
+    async def visible(principal: Principal) -> set[str]:
+        token = current_principal.set(principal)
+        try:
+            return {tool.name for tool in await mcp.list_tools()} & MIGRATION_TOOLS
+        finally:
+            current_principal.reset(token)
+
+    assert await visible(_principal(read_only=False)) == set()
+    assert await visible(_principal(read_only=False, allow_migrations=True)) == MIGRATION_TOOLS
+    # The switch alone is not enough: a read-only connection never applies anything.
+    assert await visible(_principal(read_only=True, allow_migrations=True)) == set()
+
+    token = current_principal.set(_principal(read_only=False))
+    try:
+        refused = await mcp.call_tool("apply_migration", {"migration_id": "x"})
+    finally:
+        current_principal.reset(token)
+    assert json.loads(refused.content[0].text)["error"] == "feature_disabled"
+
+
+def test_switching_migrations_on_counts_as_a_policy_change() -> None:
+    """So a connected client is sent tools/list_changed and sees the new tools."""
+    before = _principal(read_only=False)
+    after = dataclasses.replace(before, allow_migrations=True)
+    assert before.policy_fingerprint() != after.policy_fingerprint()
+
+
+def test_standalone_servers_have_no_migration_tools() -> None:
+    """Nothing to review in without the control plane."""
+    import asyncio
+
+    mcp = create_mcp_server(make_settings(read_only=False), AppState(), db_factory=object)
+    names = {tool.name for tool in asyncio.run(mcp.list_tools())}
+    assert not names & MIGRATION_TOOLS

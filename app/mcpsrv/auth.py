@@ -12,7 +12,6 @@ import hashlib
 import hmac
 import inspect
 import json
-import ssl
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -27,17 +26,13 @@ from app.context import Principal, current_client_ip, current_database, current_
 from app.db.dsn import is_postgres_dsn
 from app.db.manager import MultiTenantDatabaseManager
 from app.db.pool import Database
+from app.platform.connect import platform_ssl_context
 from app.security.crypto import decrypt_dsn
 
 log = get_logger(__name__)
 
-def _build_ssl_context_for_dsn(dsn: str) -> ssl.SSLContext | None:
-    if "neon.tech" in dsn or "sslmode=require" in dsn:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        return ctx
-    return None
+# Kept under its old name; the implementation is shared with app/platform.
+_build_ssl_context_for_dsn = platform_ssl_context
 
 _UNAUTHORIZED_BODY = (
     b'{"error":"unauthorized",'
@@ -194,6 +189,7 @@ class NeonDatabaseTokenVerifier:
                     as conn_enable_dangerous_tools,
                   (to_jsonb(c) ->> 'max_statement_timeout_ms')::int
                     as conn_max_statement_timeout_ms,
+                  (to_jsonb(c) ->> 'allow_migrations')::boolean as conn_allow_migrations,
                   CASE WHEN jsonb_typeof(to_jsonb(c) -> 'api_exposed_schemas') = 'array'
                        THEN ARRAY(SELECT jsonb_array_elements_text(
                                 to_jsonb(c) -> 'api_exposed_schemas'))
@@ -305,6 +301,7 @@ class NeonDatabaseTokenVerifier:
             api_exposed_schemas=sanitize_schema_list(
                 _row_value(row, "conn_api_exposed_schemas") or ()
             )[0],
+            allow_migrations=bool(_row_value(row, "conn_allow_migrations")),
         )
 
         async with self._lock:

@@ -47,6 +47,13 @@ class Principal:
     """The most a write call may ask for; ``None`` means ``statement_timeout_ms``."""
     api_exposed_schemas: tuple[str, ...] = ()
     """Schemas the administrator says an HTTP API serves; empty means detect them."""
+    allow_migrations: bool = False
+    """The connection's "Allow reviewed migrations" switch."""
+
+    @property
+    def migrations_enabled(self) -> bool:
+        """Reviewed migrations need a writable connection as well as their own switch."""
+        return self.allow_migrations and not self.read_only
 
     @property
     def ddl_enabled(self) -> bool:
@@ -68,6 +75,7 @@ class Principal:
             self.statement_timeout_ms,
             self.max_statement_timeout_ms,
             self.api_exposed_schemas,
+            self.migrations_enabled,
         )
 
 
@@ -89,6 +97,9 @@ class ToolDeps:
         self._static_policy = policy
         self.limits = limits
         self.capabilities = capabilities
+        # The platform's reviewed-migration store (app/platform/migrations.py); set by
+        # create_mcp_server in platform mode, None in standalone mode.
+        self.migration_store: Any = None
 
     @classmethod
     def from_settings(cls, settings: Settings, capabilities: frozenset[Capability]) -> ToolDeps:

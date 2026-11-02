@@ -182,6 +182,8 @@ def test_user_sql_never_reaches_conn_execute() -> None:
         "db/deletes.py",
         "db/exposure.py",
         "db/effects.py",
+        # reviewed migrations: split here, each statement sent on the extended protocol
+        "db/migration.py",
         "tools",
         "catalog",
     )
