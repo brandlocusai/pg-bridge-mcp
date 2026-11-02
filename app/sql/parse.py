@@ -187,6 +187,10 @@ class ParsedStatement:
     alter_actions: tuple[str, ...] = ()
     """For ALTER: one normalised name per action, e.g. ``add_column``, ``enable_rls``."""
 
+    target: TableRef | None = None
+    """The relation a DML, CREATE or ALTER statement acts on, as written (possibly
+    unqualified). ``tables`` also holds every table it merely reads."""
+
     detail: dict[str, str] = field(default_factory=dict)
 
 
@@ -279,7 +283,33 @@ def describe(node: exp.Expression) -> ParsedStatement:
         object_kind=object_kind,
         schema_targets=schema_targets,
         alter_actions=alter_actions,
+        target=_target(node) if object_kind != "SCHEMA" else None,
     )
+
+
+def _target(node: exp.Expression) -> TableRef | None:
+    """The relation written to, for statements that write to exactly one."""
+    if not isinstance(
+        node, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Create, exp.Alter)
+    ):
+        return None
+    target = node.this
+    if isinstance(target, exp.Schema):  # CREATE TABLE t (...), INSERT INTO t (cols)
+        target = target.this
+    if isinstance(target, exp.Table) and target.name:
+        # Folded the way PostgreSQL folds them, because callers re-quote these names to
+        # look the relation up: `CREATE TABLE Foo` creates foo, not "Foo".
+        schema = target.args.get("db")
+        return TableRef(
+            schema=_folded(schema) if isinstance(schema, exp.Identifier) else None,
+            name=_folded(target.this) if isinstance(target.this, exp.Identifier) else target.name,
+        )
+    return None
+
+
+def _folded(identifier: exp.Identifier) -> str:
+    name = str(identifier.this)
+    return name if identifier.quoted else name.lower()
 
 
 def _schema_targets(node: exp.Expression) -> tuple[str, ...]:
@@ -388,6 +418,7 @@ def _alter_table_command(node: exp.Command) -> ParsedStatement | None:
             tables=(table,),
             object_kind="TABLE",
             alter_actions=(action,),
+            target=table,
         )
     return None
 

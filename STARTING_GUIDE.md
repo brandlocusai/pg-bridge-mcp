@@ -174,12 +174,17 @@ Enter your Super Admin email and password.
 1. Go to **Connections** in the sidebar (`http://localhost:3000/connections`).
 2. Click **Add Connection**.
 3. Fill in the connection details:
-   - **Display Name**: e.g. `Production Analytics`
-   - **PostgreSQL DSN**: `postgresql://user:pass@db.example.com:5432/analytics?sslmode=require`
-   - **Environment**: `Production`, `Staging`, or `Development`
-   - **Read Only**: Enabled by default (strongly recommended for AI safety)
-   - **Max Pool Size**: e.g. `10`
-   - **Allowed Schemas**: Leave blank for all, or specify `public, analytics`
+   - **Connection Name** and **Slug Identifier**: e.g. `Production Analytics`, `prod-analytics`
+   - **PostgreSQL Connection URL (DSN)**: `postgresql://user:pass@db.example.com:5432/analytics?sslmode=require`
+   - **Read-Only Guard**: on by default (strongly recommended for AI safety). Turning it off
+     allows `INSERT`/`UPDATE`/`DELETE`, transactions and managed backups.
+   - **Allow schema changes (DDL)** and **Dangerous tools**: off by default.
+   - **Statement Timeout (ms)** and **Max Result Rows**: per-query limits.
+   - **Max per-call timeout (ms)**: how long a single write may ask to run. Leave blank to
+     allow no more than the statement timeout.
+   - **API-exposed schemas**: the schemas Supabase/PostgREST serves. Leave blank to let the
+     MCP server detect them; tables an agent creates there get row level security.
+   - **Allowed Schemas**: e.g. `public, analytics`. Test Connection fills this in.
 4. Click **Test Connection** — Brandlocus will verify ping latency, PostgreSQL version, and schema accessibility.
 5. Click **Save Connection** — the DSN is encrypted via AES-256-GCM before saving.
 

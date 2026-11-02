@@ -75,6 +75,16 @@ def qualified_name(schema: str, table: str) -> str:
     return f"{quote_identifier(schema)}.{quote_identifier(table)}"
 
 
+def relation_name(schema: str | None, table: str) -> str:
+    """A quoted reference as a statement wrote it: qualified only if it was.
+
+    For resolving an agent's own statement the way PostgreSQL will (``to_regclass``
+    follows ``search_path`` for an unqualified name). Generated SQL that targets a
+    relation uses ``qualified_name`` instead.
+    """
+    return qualified_name(schema, table) if schema else quote_identifier(table)
+
+
 def column_list(columns: list[str] | tuple[str, ...]) -> str:
     """Render a quoted, comma-separated column list."""
     if not columns:

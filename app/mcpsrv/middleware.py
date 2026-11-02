@@ -117,6 +117,7 @@ def build_request_logger(
                     rows_returned=rows,
                     error_code=error_code,
                     client_ip=ip,
+                    details=audit_details(result),
                 )
             return result
         finally:
@@ -303,10 +304,31 @@ def _extract_sql_fingerprint(tool_name: str | None, params: Any) -> str | None:
         table = args.get("table", "table")
         schema = args.get("schema", "public")
         return f"DESCRIBE {schema}.{table}"
-    elif tool_name in ("insert_rows", "update_rows", "delete_rows"):
+    elif tool_name in ("insert_rows", "update_rows", "delete_rows", "backup_rows"):
         table = args.get("table", "table")
         schema = args.get("schema", "public")
-        return f"{tool_name.upper()} {schema}.{table}"
+        flags = [
+            label
+            for key, label in (("backup", "backup"), ("dry_run", "dry run"))
+            if args.get(key) is True
+        ]
+        if args.get("batch_size"):
+            flags.append(f"batches of {args['batch_size']}")
+        suffix = f" ({', '.join(flags)})" if flags else ""
+        return f"{tool_name.upper()} {schema}.{table}{suffix}"
+    elif tool_name == "execute_transaction":
+        statements = args.get("statements")
+        mode = "DRY RUN" if args.get("dry_run") is True else "COMMIT"
+        if isinstance(statements, list):
+            body = ";\n".join(str(s).strip().rstrip(";") for s in statements)
+            return f"{mode}: {body}"[:1000]
+        return mode
+    elif tool_name == "backup_query":
+        sql = args.get("sql")
+        return f"BACKUP_QUERY: {str(sql).strip()}"[:1000] if sql else "BACKUP_QUERY"
+    elif tool_name == "restore_backup":
+        mode = " (dry run)" if args.get("dry_run") is True else ""
+        return f"RESTORE_BACKUP {args.get('name', '?')}{mode}"
     elif tool_name == "list_tables":
         schema = args.get("schema", "all")
         return f"LIST TABLES ({schema})"
@@ -352,6 +374,69 @@ def tool_outcome(result: Any) -> tuple[str, str | None, int | None]:
     return "success", None, _row_count(payload if payload is not None else data)
 
 
+def audit_details(result: Any) -> dict[str, Any] | None:
+    """What a write did beyond its row count: dry run or commit, per statement, backup.
+
+    Taken from the tool's own result, so the audit records what happened rather than
+    what was asked. ``None`` for reads, which have nothing to add.
+    """
+    data = _as_wire_dict(result)
+    if data.get("isError"):
+        body = _error_body(data)
+        if body and "failed_statement" in body:
+            return {"failed_statement": body["failed_statement"], "rolled_back": True}
+        return None
+    payload = data.get("structuredContent")
+    if not isinstance(payload, dict):
+        return None
+    details: dict[str, Any] = {}
+    for key in ("dry_run", "committed", "batches", "complete"):
+        if key in payload:
+            details[key] = payload[key]
+    statements = payload.get("statements")
+    if isinstance(statements, list):
+        details["statements"] = [
+            {
+                k: s[k]
+                for k in ("index", "statement", "target", "affected_rows", "row_count")
+                if isinstance(s, dict) and k in s
+            }
+            for s in statements
+        ]
+    backup = payload.get("backup")
+    if isinstance(backup, dict) and "name" in backup:
+        details["backup"] = backup["name"]
+        details["backup_rows"] = backup.get("rows")
+    if isinstance(payload.get("restored"), list):
+        details["backup"] = payload.get("name")
+        details["restored"] = [
+            {"into": r.get("into"), "rows": r.get("rows")}
+            for r in payload["restored"]
+            if isinstance(r, dict)
+        ]
+    exposure = payload.get("api_exposure")
+    if isinstance(exposure, list) and exposure:
+        details["api_exposure"] = [
+            {"relation": e.get("relation"), "action": e.get("action")}
+            for e in exposure
+            if isinstance(e, dict)
+        ]
+    return details or None
+
+
+def _error_body(data: dict[str, Any]) -> dict[str, Any] | None:
+    for block in data.get("content") or ():
+        text = block.get("text") if isinstance(block, dict) else None
+        if isinstance(text, str) and "{" in text:
+            try:
+                body = json.loads(text[text.index("{") :])
+            except ValueError:
+                continue
+            if isinstance(body, dict):
+                return body
+    return None
+
+
 def _as_wire_dict(result: Any) -> dict[str, Any]:
     if isinstance(result, dict):
         return result
@@ -365,16 +450,9 @@ def _as_wire_dict(result: Any) -> dict[str, Any]:
 
 def _error_code(data: dict[str, Any]) -> str:
     """The stable ``error`` code from our JSON error body, wherever the SDK put it."""
-    for block in data.get("content") or ():
-        text = block.get("text") if isinstance(block, dict) else None
-        if not isinstance(text, str) or "{" not in text:
-            continue
-        try:
-            body = json.loads(text[text.index("{") :])
-        except ValueError:
-            continue
-        if isinstance(body, dict) and isinstance(body.get("error"), str):
-            return str(body["error"])
+    body = _error_body(data)
+    if body is not None and isinstance(body.get("error"), str):
+        return str(body["error"])
     return "tool_error"
 
 

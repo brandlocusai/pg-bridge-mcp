@@ -78,6 +78,25 @@ class IdentifierError(PostgresMCPError):
     code = "invalid_identifier"
 
 
+class InvalidArgumentError(PostgresMCPError):
+    """A tool argument is outside what this connection allows (not an identifier)."""
+
+    code = "invalid_argument"
+
+
+class StatementFailed(Exception):
+    """One statement of a multi-statement call failed; carries which one.
+
+    Not a ``PostgresMCPError``: the error boundary classifies ``original`` exactly as it
+    would on its own, then adds ``failed_statement`` so the agent knows where to look.
+    """
+
+    def __init__(self, index: int, original: BaseException) -> None:
+        super().__init__(f"statement {index} failed")
+        self.index = index
+        self.original = original
+
+
 # --- execution -----------------------------------------------------------------------
 
 

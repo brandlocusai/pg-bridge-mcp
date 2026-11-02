@@ -51,7 +51,17 @@ READ_TOOLS = {
     "table_stats",
     "index_stats",
 }
-WRITE_TOOLS = {"insert_rows", "update_rows", "delete_rows"}
+WRITE_TOOLS = {
+    "insert_rows",
+    "update_rows",
+    "delete_rows",
+    # safe writes: transactions with a dry run, and managed backups
+    "execute_transaction",
+    "backup_rows",
+    "backup_query",
+    "list_backups",
+    "restore_backup",
+}
 ALL_TOOLS = READ_TOOLS | WRITE_TOOLS
 
 
@@ -99,7 +109,7 @@ async def test_ddl_flags_do_not_change_the_tool_list() -> None:
 
 async def test_expected_tool_counts() -> None:
     assert len(READ_TOOLS) == 24
-    assert len(ALL_TOOLS) == 27
+    assert len(ALL_TOOLS) == 32
 
 
 # --- annotations -----------------------------------------------------------------------
@@ -120,7 +130,7 @@ async def test_no_destructive_tool_is_registered_on_a_read_only_server() -> None
 async def test_mutating_tools_are_marked_destructive() -> None:
     """A client that surfaces a confirmation prompt relies on this hint being honest."""
     tools = await tools_by_name(make_settings(read_only=False))
-    for name in ("update_rows", "delete_rows"):
+    for name in ("update_rows", "delete_rows", "execute_transaction"):
         assert tools[name].annotations.destructive_hint is True, name  # type: ignore[attr-defined]
 
 

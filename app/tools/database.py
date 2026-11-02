@@ -10,6 +10,7 @@ from pydantic import Field
 
 from app.catalog import metadata as catalog_metadata
 from app.context import AppContext, ToolDeps
+from app.db import exposure
 from app.db.pool import Database
 from app.mcpsrv.errors import ErrorTranslator, error_boundary
 from app.sql.policy import ddl_summary
@@ -31,6 +32,8 @@ async def database_info_impl(db: Database, deps: ToolDeps) -> dict[str, Any]:
     info = await fetch_one(db, sql, params) or {}
     principal = deps.principal
     policy = deps.policy
+    async with db.read_transaction() as conn:
+        api = await exposure.detect(db, conn, deps.api_exposed_schemas)
     info["server_policy"] = {
         "policy_source": (
             "database_connection" if policy.platform_managed else "server_environment"
@@ -44,8 +47,14 @@ async def database_info_impl(db: Database, deps: ToolDeps) -> dict[str, Any]:
         # What is enforced, which is the server's cap (see the README's Known limits).
         "max_result_rows": deps.limits.max_rows,
         "statement_timeout_ms": deps.statement_timeout_ms,
+        # The most a write tool's statement_timeout_ms argument may ask for.
+        "max_statement_timeout_ms": deps.max_statement_timeout_ms,
         "allowed_schemas": list(deps.allowed_schemas) or "all non-system schemas",
         "dangerous_tools_enabled": deps.dangerous_tools_enabled,
+        # Where backup_rows / delete_rows(backup=true) keep copies; not reachable by SQL.
+        "managed_backup_schema": deps.settings.managed_backup_schema,
+        # Schemas an HTTP API serves; tables created there get row level security.
+        "api_exposure": api.to_dict(),
     }
     stats = db.stats()
     modes = db.pool_modes()

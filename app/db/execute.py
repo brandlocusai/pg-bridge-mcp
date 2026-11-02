@@ -19,7 +19,8 @@ from collections.abc import Sequence
 from typing import Any
 
 from app.config.logging import get_logger
-from app.config.settings import Settings
+from app.config.settings import CLIENT_TIMEOUT_MARGIN_SECONDS, Settings
+from app.db import exposure
 from app.db.pool import Database
 from app.db.results import QueryResult, build_result, parse_command_tag
 from app.exceptions import FeatureDisabledError
@@ -92,7 +93,7 @@ async def run_read_query(
         # not expose.
         statement = await conn.prepare(sql)
         columns = _columns_from_attributes(statement)
-        rows = await _fetch_bounded(statement, params, limits.max_rows + 1)
+        rows = await fetch_bounded(statement, params, limits.max_rows + 1)
         result = build_result(
             columns or _columns_from_rows(rows),
             rows,
@@ -107,7 +108,7 @@ async def run_read_query(
     return result
 
 
-async def _fetch_bounded(statement: Any, params: Sequence[Any], count: int) -> list[Any]:
+async def fetch_bounded(statement: Any, params: Sequence[Any], count: int) -> list[Any]:
     """Pull at most ``count`` rows through a server-side cursor, in one round trip.
 
     Iterates the cursor rather than awaiting it, and that choice is load-bearing. With
@@ -139,20 +140,42 @@ async def execute_sql_statement(
     limits: Limits,
     params: Sequence[Any] = (),
     log_sql: bool = False,
+    statement_timeout_ms: int | None = None,
+    api_schemas: tuple[str, ...] = (),
 ) -> QueryResult:
     """Validate and run arbitrary submitted SQL.
 
     The policy check happens before anything touches a connection, so refused SQL costs
-    no database time at all.
+    no database time at all. ``statement_timeout_ms`` applies to writes only and has
+    already been checked against the administrator's maximum; reads keep the session
+    timeout, because a long read holds back VACUUM.
     """
     statement = validate_statement(sql, policy)
 
     if statement.writes:
         return await _run_write(
-            db, sql, statement, params=params, limits=limits, log_sql=log_sql
+            db,
+            sql,
+            statement,
+            params=params,
+            limits=limits,
+            log_sql=log_sql,
+            statement_timeout_ms=statement_timeout_ms,
+            api_schemas=api_schemas,
         )
 
     return await run_read_query(db, sql, params=params, limits=limits, log_sql=log_sql)
+
+
+def client_timeout_for(statement_timeout_ms: int | None, default: float) -> float:
+    """asyncpg's own timeout for a call, kept above PostgreSQL's statement_timeout.
+
+    PostgreSQL must give up first: its cancel leaves the connection usable, while an
+    asyncpg-side timeout has to cancel from a new connection (see CLIENT_TIMEOUT_MARGIN).
+    """
+    if statement_timeout_ms is None:
+        return default
+    return max(default, statement_timeout_ms / 1000 + CLIENT_TIMEOUT_MARGIN_SECONDS)
 
 
 async def _run_write(
@@ -163,6 +186,8 @@ async def _run_write(
     params: Sequence[Any],
     limits: Limits,
     log_sql: bool,
+    statement_timeout_ms: int | None = None,
+    api_schemas: tuple[str, ...] = (),
 ) -> QueryResult:
     """Run a validated mutating statement on the write pool, atomically.
 
@@ -170,12 +195,20 @@ async def _run_write(
     output columns and yields rows; a plain ``INSERT`` reports no columns and yields an
     empty list. Either way the command tag from ``get_statusmsg()`` carries the affected
     row count, and we stay on the extended protocol throughout.
+
+    A table created in a schema an HTTP API serves gets row level security in the same
+    transaction (see ``app/db/exposure.py``).
     """
-    async with db.write_transaction() as conn:
-        prepared = await conn.prepare(sql)
+    timeout = client_timeout_for(statement_timeout_ms, db.client_timeout)
+    async with db.write_transaction(statement_timeout_ms=statement_timeout_ms) as conn:
+        existed = await exposure.relation_before(conn, statement)
+        prepared = await conn.prepare(sql, timeout=timeout)
         columns = _columns_from_attributes(prepared)
-        rows = await prepared.fetch(*params)
+        rows = await prepared.fetch(*params, timeout=timeout)
         status = prepared.get_statusmsg()
+        notices = await exposure.secure_after_write(
+            db, conn, statement, configured=api_schemas, existed_before=existed
+        )
 
         if columns:
             result = build_result(
@@ -194,6 +227,7 @@ async def _run_write(
         result.affected_rows = parse_command_tag(status)
         if result.affected_rows is None and columns:
             result.affected_rows = len(rows)
+        result.api_exposure = notices
 
     if log_sql:
         log.debug(

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.config.settings import Capability, Settings
 from app.db.execute import Limits
+from app.exceptions import InvalidArgumentError
 from app.sql.policy import SqlPolicy
 
 if TYPE_CHECKING:
@@ -42,6 +43,10 @@ class Principal:
     max_result_rows: int = 500
     allow_ddl: bool = False
     enable_dangerous_tools: bool = False
+    max_statement_timeout_ms: int | None = None
+    """The most a write call may ask for; ``None`` means ``statement_timeout_ms``."""
+    api_exposed_schemas: tuple[str, ...] = ()
+    """Schemas the administrator says an HTTP API serves; empty means detect them."""
 
     @property
     def ddl_enabled(self) -> bool:
@@ -61,6 +66,8 @@ class Principal:
             self.enable_dangerous_tools,
             self.allowed_schemas,
             self.statement_timeout_ms,
+            self.max_statement_timeout_ms,
+            self.api_exposed_schemas,
         )
 
 
@@ -108,6 +115,7 @@ class ToolDeps:
                 max_query_length=self._static_policy.max_query_length,
                 allowed_schemas=tuple(schemas or ()),
                 platform_managed=True,
+                reserved_schemas=(self.settings.managed_backup_schema,),
             )
         return self._static_policy
 
@@ -150,6 +158,46 @@ class ToolDeps:
         if active is not None:
             return active.statement_timeout_ms
         return self.settings.statement_timeout_ms
+
+    @property
+    def max_statement_timeout_ms(self) -> int:
+        """The ceiling for a write call's ``statement_timeout_ms`` argument.
+
+        Never below the default timeout: an unset maximum means calls may shorten the
+        timeout but not extend it, which is how the server behaved before the argument.
+        """
+        active = current_principal.get()
+        if active is not None:
+            ceiling = active.max_statement_timeout_ms
+        else:
+            ceiling = self.settings.max_statement_timeout_ms
+        return max(ceiling or 0, self.statement_timeout_ms)
+
+    def write_timeout_ms(self, requested: int | None) -> int | None:
+        """Validate a per-call write timeout against the administrator's maximum.
+
+        Returns ``None`` when nothing was requested, so the session default applies.
+        Refuses rather than clamps: a silently shortened timeout would surface later as
+        an unexplained query_timeout.
+        """
+        if requested is None:
+            return None
+        ceiling = self.max_statement_timeout_ms
+        if requested > ceiling:
+            raise InvalidArgumentError(
+                f"statement_timeout_ms={requested} exceeds this connection's maximum of "
+                f"{ceiling} ms. Ask for at most {ceiling}, split the work (delete_rows "
+                "accepts batch_size), or ask an administrator to raise the maximum."
+            )
+        return requested
+
+    @property
+    def api_exposed_schemas(self) -> tuple[str, ...]:
+        """Schemas declared API-exposed by configuration; empty means detect them."""
+        active = current_principal.get()
+        if active is not None and active.api_exposed_schemas:
+            return active.api_exposed_schemas
+        return self.settings.api_exposed_schema_list
 
 
 @dataclass

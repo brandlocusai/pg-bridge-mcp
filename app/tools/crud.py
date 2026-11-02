@@ -25,12 +25,23 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 
 from app.context import AppContext, ToolDeps
+from app.db import deletes
+from app.db.backups import Relation
+from app.db.execute import client_timeout_for
 from app.db.pool import Database
 from app.db.results import build_result, parse_command_tag
-from app.exceptions import IdentifierError, ReadOnlyViolationError
+from app.exceptions import IdentifierError, InvalidArgumentError
 from app.mcpsrv.errors import ErrorTranslator, error_boundary
 from app.sql.identifiers import column_list, qualified_name, quote_identifier
-from app.tools._shared import db_of, require_columns, require_relation
+from app.tools._shared import (
+    created_by,
+    db_of,
+    generated_sql_guard,
+    require_columns,
+    require_relation,
+    require_writable,
+    statement_timeout_field,
+)
 from app.tools.query import ColumnFilter, _build_where
 
 WRITE_TOOL = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
@@ -40,6 +51,11 @@ DESTRUCTIVE_TOOL = ToolAnnotations(
 
 # A single call should not be able to rewrite an unbounded number of rows by accident.
 MAX_ROWS_PER_CALL = 1_000
+
+# delete_rows(batch_size=...) starts no new batch after this long, so one call stays
+# well inside a client's tool timeout; it reports how far it got and can be repeated.
+BATCH_BUDGET_SECONDS = 60.0
+MAX_BATCH_SIZE = 50_000
 
 
 async def insert_rows_impl(
@@ -51,6 +67,7 @@ async def insert_rows_impl(
     rows: list[dict[str, Any]],
     returning: list[str] | None = None,
     on_conflict_do_nothing: bool = False,
+    statement_timeout_ms: int | None = None,
 ) -> dict[str, Any]:
     """Insert rows in one transaction.
 
@@ -104,7 +121,15 @@ async def insert_rows_impl(
     if returning:
         sql += f" RETURNING {column_list(returning)}"
 
-    return await _run_write(db, deps, sql, params, schema=schema, table=table)
+    return await _run_write(
+        db,
+        deps,
+        sql,
+        params,
+        schema=schema,
+        table=table,
+        statement_timeout_ms=statement_timeout_ms,
+    )
 
 
 async def update_rows_impl(
@@ -117,6 +142,7 @@ async def update_rows_impl(
     filters: list[ColumnFilter] | None = None,
     all_rows: bool = False,
     returning: list[str] | None = None,
+    statement_timeout_ms: int | None = None,
 ) -> dict[str, Any]:
     if not values:
         raise IdentifierError("no column values were provided to update")
@@ -145,7 +171,15 @@ async def update_rows_impl(
     if returning:
         sql += f" RETURNING {column_list(returning)}"
 
-    return await _run_write(db, deps, sql, params, schema=schema, table=table)
+    return await _run_write(
+        db,
+        deps,
+        sql,
+        params,
+        schema=schema,
+        table=table,
+        statement_timeout_ms=statement_timeout_ms,
+    )
 
 
 async def delete_rows_impl(
@@ -157,23 +191,75 @@ async def delete_rows_impl(
     filters: list[ColumnFilter] | None = None,
     all_rows: bool = False,
     returning: list[str] | None = None,
+    backup: bool = False,
+    batch_size: int | None = None,
+    max_batches: int | None = None,
+    dry_run: bool = False,
+    statement_timeout_ms: int | None = None,
 ) -> dict[str, Any]:
+    """Delete matching rows; optionally back them up, batch them, or rehearse it.
+
+    With none of ``backup``, ``batch_size`` or ``dry_run`` this is the single DELETE it
+    always was. Any of them hands over to ``app/db/deletes.py``.
+    """
+    require_writable(deps)
     filters = filters or []
     _require_scope(filters, all_rows, action="delete")
+    if returning and batch_size is not None:
+        raise InvalidArgumentError(
+            "returning cannot be combined with batch_size: a batched delete spans several "
+            "transactions. Use dry_run with returning to preview rows instead."
+        )
 
     await require_relation(db, schema, table, deps=deps)
     await require_columns(db, schema, table, [f.column for f in filters], what="delete filter")
     if returning:
         await require_columns(db, schema, table, returning, what="returning")
 
-    sql = f"DELETE FROM {qualified_name(schema, table)}"
     where_sql, params = _build_where(filters)
+
+    if backup or batch_size is not None or dry_run:
+        timeout_ms = deps.write_timeout_ms(statement_timeout_ms)
+        return await deletes.delete_rows(
+            db,
+            source=Relation(schema, table),
+            where_sql=where_sql,
+            params=params,
+            guard=generated_sql_guard(deps),
+            backup=backup,
+            backup_schema=deps.settings.managed_backup_schema,
+            created_by=created_by(deps),
+            description={
+                "filters": [f.model_dump() for f in filters],
+                "all_rows": all_rows,
+            },
+            batch_size=batch_size,
+            max_batches=max_batches,
+            dry_run=dry_run,
+            statement_timeout_ms=timeout_ms,
+            client_timeout=client_timeout_for(timeout_ms, db.client_timeout),
+            budget_seconds=BATCH_BUDGET_SECONDS,
+            returning=returning,
+            max_rows=deps.limits.max_rows,
+            max_bytes=deps.limits.max_bytes,
+            max_cell_chars=deps.limits.max_cell_chars,
+        )
+
+    sql = f"DELETE FROM {qualified_name(schema, table)}"
     if where_sql:
         sql += f" WHERE {where_sql}"
     if returning:
         sql += f" RETURNING {column_list(returning)}"
 
-    return await _run_write(db, deps, sql, params, schema=schema, table=table)
+    return await _run_write(
+        db,
+        deps,
+        sql,
+        params,
+        schema=schema,
+        table=table,
+        statement_timeout_ms=statement_timeout_ms,
+    )
 
 
 def _require_scope(filters: list[ColumnFilter], all_rows: bool, *, action: str) -> None:
@@ -215,16 +301,16 @@ async def _run_write(
     *,
     schema: str,
     table: str,
+    statement_timeout_ms: int | None = None,
 ) -> dict[str, Any]:
     """Execute a generated write statement atomically and shape the response."""
-    if deps.policy.read_only:
-        raise ReadOnlyViolationError(
-            "This database connection is configured as read-only. Data modifications (INSERT, UPDATE, DELETE) are not permitted."
-        )
-    async with db.write_transaction() as conn:
-        prepared = await conn.prepare(sql)
+    require_writable(deps)
+    timeout_ms = deps.write_timeout_ms(statement_timeout_ms)
+    timeout = client_timeout_for(timeout_ms, db.client_timeout)
+    async with db.write_transaction(statement_timeout_ms=timeout_ms) as conn:
+        prepared = await conn.prepare(sql, timeout=timeout)
         attributes = prepared.get_attributes()
-        records = await prepared.fetch(*params)
+        records = await prepared.fetch(*params, timeout=timeout)
         status = prepared.get_statusmsg()
 
     affected = parse_command_tag(status)
@@ -285,6 +371,7 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
                 description="Skip rows that violate a unique constraint instead of failing.",
             ),
         ] = False,
+        statement_timeout_ms: Annotated[int | None, statement_timeout_field()] = None,
     ) -> dict[str, Any]:
         async with error_boundary(translator, "insert_rows"):
             return await insert_rows_impl(
@@ -295,6 +382,7 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
                 rows=rows,
                 returning=returning,
                 on_conflict_do_nothing=on_conflict_do_nothing,
+                statement_timeout_ms=statement_timeout_ms,
             )
 
     @mcp.tool(
@@ -331,6 +419,7 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
             list[str] | None,
             Field(default=None, description="Columns to return for each updated row."),
         ] = None,
+        statement_timeout_ms: Annotated[int | None, statement_timeout_field()] = None,
     ) -> dict[str, Any]:
         async with error_boundary(translator, "update_rows"):
             return await update_rows_impl(
@@ -342,14 +431,16 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
                 filters=filters,
                 all_rows=all_rows,
                 returning=returning,
+                statement_timeout_ms=statement_timeout_ms,
             )
 
     @mcp.tool(
         name="delete_rows",
         description=(
             "Delete rows matching filters. Filters are required unless all_rows=true is "
-            "passed explicitly. Foreign keys with ON DELETE CASCADE may remove related "
-            "rows: check list_foreign_keys first."
+            "passed explicitly. backup=true first copies the rows, and rows ON DELETE "
+            "CASCADE would remove, into a private backup; dry_run=true reports counts, "
+            "triggers and cascades, then rolls back; batch_size deletes in batches."
         ),
         annotations=DESTRUCTIVE_TOOL,
     )
@@ -375,6 +466,32 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
             list[str] | None,
             Field(default=None, description="Columns to return for each deleted row."),
         ] = None,
+        backup: Annotated[
+            bool,
+            Field(
+                default=False,
+                description="Back up the rows and their cascade dependants first, in the "
+                "same transaction; restore with restore_backup.",
+            ),
+        ] = False,
+        batch_size: Annotated[
+            int | None,
+            Field(
+                default=None,
+                ge=1,
+                le=MAX_BATCH_SIZE,
+                description="Delete in batches of this many rows, one transaction each, "
+                "until done or about a minute has passed.",
+            ),
+        ] = None,
+        max_batches: Annotated[
+            int | None,
+            Field(default=None, ge=1, description="Stop after this many batches."),
+        ] = None,
+        dry_run: Annotated[
+            bool, Field(default=False, description="Execute, report, then roll back.")
+        ] = False,
+        statement_timeout_ms: Annotated[int | None, statement_timeout_field()] = None,
     ) -> dict[str, Any]:
         async with error_boundary(translator, "delete_rows"):
             return await delete_rows_impl(
@@ -385,5 +502,10 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
                 filters=filters,
                 all_rows=all_rows,
                 returning=returning,
+                backup=backup,
+                batch_size=batch_size,
+                max_batches=max_batches,
+                dry_run=dry_run,
+                statement_timeout_ms=statement_timeout_ms,
             )
 

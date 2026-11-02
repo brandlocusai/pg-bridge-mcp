@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 import uuid
 from dataclasses import dataclass
@@ -33,6 +34,8 @@ class AuditEvent:
     rows_returned: int | None
     error_code: str | None
     client_ip: str | None
+    details: dict[str, Any] | None = None
+    """For write tools: dry run or commit, per-statement counts, backup name."""
 
 
 class PlatformAuditLogger:
@@ -44,6 +47,9 @@ class PlatformAuditLogger:
         self._pool: asyncpg.Pool | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._closing = False
+        # Cleared the first time an insert finds no `details` column, i.e. a control
+        # plane that has not run its migration yet; events are then stored without it.
+        self._details_column = True
 
     async def start(self) -> None:
         """Start the background audit worker and connection pool."""
@@ -77,11 +83,13 @@ class PlatformAuditLogger:
         rows_returned: int | None = None,
         error_code: str | None = None,
         client_ip: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         """Enqueue an audit event without blocking the caller."""
         if self._closing:
             return
         event = AuditEvent(
+            details=details,
             token_id=token_id,
             user_id=user_id,
             connection_id=connection_id,
@@ -117,13 +125,11 @@ class PlatformAuditLogger:
         u_id = uuid.UUID(event.user_id) if event.user_id else None
         c_id = uuid.UUID(event.connection_id) if event.connection_id else None
 
-        sql = """
-        INSERT INTO public.mcp_audit_logs (
-            token_id, user_id, connection_id, tool_name, sql_fingerprint,
-            status, duration_ms, rows_returned, error_code, client_ip
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        """
-        params = (
+        columns = (
+            "token_id, user_id, connection_id, tool_name, sql_fingerprint, "
+            "status, duration_ms, rows_returned, error_code, client_ip"
+        )
+        params: tuple[Any, ...] = (
             t_id,
             u_id,
             c_id,
@@ -135,19 +141,38 @@ class PlatformAuditLogger:
             event.error_code,
             event.client_ip,
         )
+        placeholders = [f"${i}" for i in range(1, len(params) + 1)]
+        if self._details_column:
+            columns += ", details"
+            params = (*params, json.dumps(event.details, default=str) if event.details else None)
+            placeholders.append(f"${len(params)}::jsonb")
+        # Column names and placeholders are fixed text; every value is bound.
+        sql = (
+            f"INSERT INTO public.mcp_audit_logs ({columns}) "  # noqa: S608
+            f"VALUES ({', '.join(placeholders)})"
+        )
 
         try:
-            if self._pool is not None:
-                async with self._pool.acquire() as conn:
-                    await conn.execute(sql, *params)
-            else:
-                conn = await asyncpg.connect(self._url, timeout=5.0)
-                try:
-                    await conn.execute(sql, *params)
-                finally:
-                    await conn.close()
+            await self._insert(sql, params)
+        except asyncpg.UndefinedColumnError:
+            # The control plane has not added mcp_audit_logs.details yet. Keep auditing
+            # without it rather than losing the event.
+            log.warning("audit_details_column_missing", detail="run the control plane migration")
+            self._details_column = False
+            await self._persist_event(event)
         except Exception as exc:
             log.warning("audit_persist_failed", tool=event.tool_name, error=str(exc))
+
+    async def _insert(self, sql: str, params: tuple[Any, ...]) -> None:
+        if self._pool is not None:
+            async with self._pool.acquire() as conn:
+                await conn.execute(sql, *params)
+            return
+        conn = await asyncpg.connect(self._url, timeout=5.0)
+        try:
+            await conn.execute(sql, *params)
+        finally:
+            await conn.close()
 
     async def close(self, timeout: float = 3.0) -> None:
         """Drain remaining logs and gracefully terminate."""

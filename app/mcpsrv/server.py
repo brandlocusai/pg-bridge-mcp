@@ -53,7 +53,8 @@ from app.mcpsrv.middleware import (
 from app.observability.audit import PlatformAuditLogger
 from app.observability.redact import Redactor
 from app.sql.policy import ddl_summary
-from app.tools import crud, database, diagnostics, query, schema
+from app.tools import backups as backup_tools
+from app.tools import crud, database, diagnostics, query, schema, transaction
 from app.version import VERSION
 
 log = get_logger(__name__)
@@ -70,6 +71,8 @@ REGISTRARS: tuple[tuple[Capability, Registrar], ...] = (
     (Capability.READ, database.register),
     (Capability.READ, diagnostics.register),
     (Capability.WRITE, crud.register),
+    (Capability.WRITE, transaction.register),
+    (Capability.WRITE, backup_tools.register),
 )
 
 
@@ -127,11 +130,24 @@ def server_instructions(settings: Settings, deps: ToolDeps | None = None) -> str
             "a read-only transaction. Do not attempt writes."
         )
     else:
-        lines.append(
+        lines += [
             "Writes are enabled. Prefer insert_rows / update_rows / delete_rows over raw "
             "SQL: they validate identifiers, bind values as parameters, and refuse an "
-            "unscoped UPDATE or DELETE unless all_rows=true is passed on purpose."
-        )
+            "unscoped UPDATE or DELETE unless all_rows=true is passed on purpose.",
+            "",
+            "Changing or deleting many rows safely:",
+            "  - execute_transaction runs several statements all-or-nothing; dry_run=true "
+            "executes them, reports per-statement counts, triggers that fire and FK "
+            "cascades, then rolls back. Commit the same list afterwards.",
+            "  - delete_rows(backup=true) first copies the rows, and the rows ON DELETE "
+            "CASCADE will remove, into a private backup; batch_size spreads a large delete "
+            "over batches. restore_backup puts a backup back (dry_run first: it names the "
+            "triggers restoring will fire). backup_rows / backup_query take a backup alone.",
+            f"  - write tools accept statement_timeout_ms up to "
+            f"{deps.max_statement_timeout_ms} ms.",
+            "  - a table you create in a schema an HTTP API serves (e.g. Supabase's public) "
+            "gets row level security enabled automatically; the response says so.",
+        ]
         if ddl["enabled"]:
             alter_forms = cast("list[str]", ddl["alter"])
             lines += [
@@ -199,7 +215,18 @@ def summarize_schemas(schemas: tuple[str, ...], *, limit: int = 30) -> str:
     return text
 
 
-WRITE_TOOLS: frozenset[str] = frozenset({"insert_rows", "update_rows", "delete_rows"})
+WRITE_TOOLS: frozenset[str] = frozenset(
+    {
+        "insert_rows",
+        "update_rows",
+        "delete_rows",
+        "execute_transaction",
+        "backup_rows",
+        "backup_query",
+        "list_backups",
+        "restore_backup",
+    }
+)
 
 
 class DynamicMCPServer(MCPServer[Any]):

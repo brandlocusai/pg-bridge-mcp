@@ -75,11 +75,19 @@ ignore = [
 #                    pg_catalog (app/tools/_shared.require_columns / require_relation)
 #                    and quoted (app/sql/identifiers.quote_identifier), and operators
 #                    only from a fixed allow-list. Values are always bound parameters.
+#   - app/db/backups.py, app/db/deletes.py
+#                    interpolate the configured backup schema (validated at startup),
+#                    names the server generates, and table/column names read from
+#                    pg_catalog - all quoted - plus WHERE fragments from the CRUD filter
+#                    builder. Values, ctids included, are bound. The data-moving
+#                    statements also pass the SQL guard (tools/_shared.generated_sql_guard).
 # The property is covered by tests/security/test_sql_injection.py rather than by this
 # rule, which cannot see the validation.
 "app/catalog/*.py" = ["S608"]
 "app/tools/query.py" = ["S608"]
 "app/tools/crud.py" = ["S608"]
+"app/db/backups.py" = ["S608"]
+"app/db/deletes.py" = ["S608"]
 
 [tool.mypy]
 python_version = "3.12"

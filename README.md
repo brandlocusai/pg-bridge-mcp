@@ -22,7 +22,7 @@ Target PostgreSQL Database(s) (Dynamic per developer)
 ```
 
 - **Dual Operating Modes**: Brandlocus Multi-Tenant (Next.js control plane + Neon) or Standalone (single DSN).
-- **27 tools** for schema introspection, querying, query analysis, CRUD, and diagnostics.
+- **32 tools** for schema introspection, querying, query analysis, CRUD, safe multi-statement writes with managed backups, and diagnostics.
 - **Read-only by default**, enforced in four independent layers.
 - **Streamable HTTP** transport at `/mcp`, compatible with Claude Desktop, Cursor, Windsurf, VS Code / Cline.
 - **Dynamic & Bearer-token auth**: SHA-256 hashed developer tokens or static secrets.
@@ -76,6 +76,8 @@ from this server's environment. `READ_ONLY`, `ALLOW_DDL`, `ENABLE_DANGEROUS_TOOL
 | Allow schema changes (DDL) | `ALLOW_DDL=true` | `CREATE` / `DROP`, and a fixed set of `ALTER` forms ([DDL](#ddl)). Needs Read & Write and Dangerous tools. |
 | Dangerous tools | `ENABLE_DANGEROUS_TOOLS=true` | `analyze_query` (`EXPLAIN ANALYZE`) |
 | Allowed Schemas | `ALLOWED_SCHEMAS` | Schema names only. Permission names are rejected. Also limits which schemas DDL may create or drop. |
+| Max per-call timeout (ms) | `MAX_STATEMENT_TIMEOUT_MS` | The most a write call's `statement_timeout_ms` may ask for. Blank: no more than Statement Timeout. |
+| API-exposed schemas | `API_EXPOSED_SCHEMAS` | Schemas an HTTP API (Supabase/PostgREST) serves; tables created there get row level security. Blank: detect. |
 
 Changes reach the MCP server within a couple of seconds, with no restart. An agent can
 call `database_info` to see the permissions in force for its token
@@ -353,7 +355,7 @@ async with httpx2.AsyncClient(
 
 ## The tools
 
-24 tools on a read-only server; 27 when writes are enabled. The write tools are **not
+24 tools on a read-only server; 32 when writes are enabled. The write tools are **not
 registered at all** in read-only mode, so an agent never sees a capability the server
 does not have.
 
@@ -401,11 +403,24 @@ can answer *why is this query slow?* rather than being handed a raw plan tree.
 |---|---|
 | `insert_rows` | Insert rows, one atomic statement, with `RETURNING` |
 | `update_rows` | Update matching rows — **requires filters** unless `all_rows=true` |
-| `delete_rows` | Delete matching rows — **requires filters** unless `all_rows=true` |
+| `delete_rows` | Delete matching rows — **requires filters** unless `all_rows=true`. Optional `backup`, `dry_run`, `batch_size` / `max_batches` ([Safe writes](#safe-writes)) |
 
 Structured arguments only. Values are always bound parameters; identifiers are validated
 against `pg_catalog` and then quoted. There is no argument through which caller text
-becomes SQL syntax.
+becomes SQL syntax. Every write tool, and `execute_sql` for writes, accepts an optional
+`statement_timeout_ms` (see [Safe writes](#safe-writes)).
+
+### Safe writes (only when `READ_ONLY=false`)
+
+| Tool | Purpose |
+|---|---|
+| `execute_transaction` | Several statements, all or nothing. `dry_run=true` executes them, reports per-statement counts, a `RETURNING` sample, triggers that fire and FK cascades, then rolls back |
+| `backup_rows` | Copy rows matching filters into a private, server-managed backup |
+| `backup_query` | Copy the result of a SELECT (e.g. dependants via a subquery) into a backup |
+| `list_backups` | Managed backups, newest first, with row counts and dependants |
+| `restore_backup` | Put a backup's rows back, parents before dependants; `dry_run` names the triggers restoring fires |
+
+See [Safe writes](#safe-writes) for how they behave.
 
 ### Metadata and diagnostics
 
@@ -419,6 +434,115 @@ becomes SQL syntax.
 | `connection_stats` | Connections by state, slot usage, and this server's own pool |
 | `table_stats` | Access patterns, dead-tuple ratios, sizes, vacuum times |
 | `index_stats` | Index usage, flagging never-scanned indexes |
+
+---
+
+## Safe writes
+
+For work like "delete 13,700 old rows and their 46,000 dependants, with a backup first":
+preview it, commit the same plan, and keep a copy you can put back.
+
+### Transactions and dry runs
+
+`execute_transaction(statements, dry_run)` runs a list of statements (up to 50) in one
+transaction on the write pool. Every statement passes the SQL guard before any of them
+runs, so a refused statement fails the whole call with nothing executed. A statement that
+fails while running rolls back everything before it; the error names it
+(`failed_statement`, `rolled_back: true`).
+
+With `dry_run=true` the statements really execute — so counts are exact, constraints are
+checked and triggers run — and then the transaction is rolled back. The response gives,
+per statement: `affected_rows`, up to `max_rows_per_statement` rows of a `SELECT` or
+`RETURNING` (counts stay exact; `RETURNING` rows are streamed, not held), the triggers
+that fire, and for deletes the foreign keys that cascade, set NULL or block. Commit the
+same list afterwards. Triggers' effects inside the database are rolled back with
+everything else; anything a trigger does outside it (an outbound connection) is not.
+
+Transaction control (`BEGIN`, `COMMIT`, `SAVEPOINT`, …) is refused inside the list.
+
+### Managed backups
+
+Backups live in a schema the server creates and locks down (`MANAGED_BACKUP_SCHEMA`,
+default `mcp_backups`):
+
+- all privileges revoked from `PUBLIC` and, where they exist, `anon`, `authenticated` and
+  `service_role`; row level security on for every table — so even if an API were later
+  pointed at the schema it would serve nothing;
+- a `backup_registry` table records each backup's source, row count, origin, who took it
+  and the filters used;
+- agent SQL cannot reference the schema at all, whatever `ALLOWED_SCHEMAS` says; only
+  these tools reach it. The server performs the `REVOKE` and `ENABLE ROW LEVEL SECURITY`
+  itself, so agents never need either.
+
+| How | Backs up |
+|---|---|
+| `backup_rows(schema, table, filters)` | Rows matching structured filters |
+| `backup_query(sql, restore_into_schema, restore_into_table)` | The result of a SELECT, for rows filters cannot describe |
+| `delete_rows(…, backup=true)` | The rows it deletes **and** every row an `ON DELETE CASCADE` removes with them, in the same transaction as the delete |
+
+Each returns the backup's name, `restore_backup(name='…')`, and `restore_sql`: the
+`INSERT … SELECT` statements a person can run instead (for example in Supabase Studio).
+`restore_backup` restores parents before dependants, skips generated columns, keeps
+`GENERATED ALWAYS` identity values (`OVERRIDING SYSTEM VALUE`), and with
+`skip_conflicts=true` skips rows whose key exists again. Its dry run lists the triggers
+restoring will fire — restoring 13,000 rows into a table with an `AFTER INSERT`
+notification fan-out sends 13,000 notifications.
+
+`delete_rows(backup=true)` locks the rows it will delete (`SELECT … FOR UPDATE`), copies
+them and their cascade dependants, then deletes exactly those rows by `ctid`: the backup
+holds precisely what was deleted. It refuses cascades it cannot copy exactly — a table
+reached by two paths, a self-reference, more than three levels — and says to use
+`backup_query` and `execute_transaction` instead. `ON DELETE SET NULL` dependants are
+reported under `not_backed_up`: their rows survive with a changed reference.
+
+Backups need a writable connection, not the schema-changes switch: the server, not the
+agent, creates the backup tables. The data-moving statements (copy, delete, restore) also
+pass the SQL guard under the caller's policy.
+
+### Large deletes
+
+`delete_rows(batch_size=N)` deletes N rows per transaction until done or about a minute
+has passed, then reports `complete: false` and how far it got; calling again continues.
+`max_batches` stops sooner. Batches are not atomic with each other — use
+`execute_transaction` when the whole delete must be one transaction. `dry_run` covers
+every matching row in one rolled-back transaction.
+
+### Timeouts
+
+Write tools, and `execute_sql` for a write, accept `statement_timeout_ms`. It applies to
+that call's transaction only and may not exceed the connection's maximum
+(`MAX_STATEMENT_TIMEOUT_MS`, or the dashboard's **Max per-call timeout**); an unset
+maximum means a call may shorten the timeout but not extend it. A request above the
+maximum is refused (`invalid_argument`) rather than silently clamped. Reads always use
+the default: a long read holds back `VACUUM`. `database_info` reports the maximum.
+
+### Supabase and other HTTP APIs
+
+On Supabase, PostgREST serves the schemas in `pgrst.db_schemas` (including `public`) to
+the `anon` and `authenticated` roles, and default privileges grant those roles every new
+table there — with row level security off. A table an agent creates in `public` is
+readable through the public API key until someone enables RLS.
+
+So when a `CREATE TABLE` (including `CREATE TABLE … AS` and `LIKE`) lands in an
+API-exposed schema, the server enables row level security on it **in the same
+transaction**, before the table is ever committed, and the response says so under
+`api_exposure` with the API roles' privileges. A `CREATE TABLE IF NOT EXISTS` that
+matched an existing table leaves it alone. Views and materialized views cannot carry RLS
+and return rows with their owner's privileges, so creating one there is a warning, as is
+`DISABLE ROW LEVEL SECURITY` on a table the API roles can read.
+
+Exposed schemas come from, in order: the connection's **API-exposed schemas** setting
+(`API_EXPOSED_SCHEMAS`), `pgrst.db_schemas` set on the `authenticator` role, or — when
+`anon`/`authenticated` exist but PostgREST is configured by environment, as on
+self-hosted Supabase — Supabase's default `public, storage, graphql_public`.
+`database_info` shows which applies (`server_policy.api_exposure`).
+
+### Audit
+
+Every write tool is audited with its outcome and row count (see [Logging](#logging)). In
+Brandlocus mode `mcp_audit_logs.details` also records dry run or commit, per-statement
+counts, batches, and the backup name; `sql_fingerprint` starts with `DRY RUN:` or
+`COMMIT:` for transactions.
 
 ---
 
@@ -602,6 +726,8 @@ The server runs in one of two modes depending on which variables are provided:
 | `ALLOWED_SCHEMAS` | *(all non-system)* | Comma-separated schema allow-list. Schema names only: startup fails if a setting such as `ALLOW_DDL` is typed into it. |
 | `ALLOW_DDL` | `false` | Permit DDL. Requires `ENABLE_DANGEROUS_TOOLS` too. |
 | `ENABLE_DANGEROUS_TOOLS` | `false` | Enables `EXPLAIN ANALYZE` and, with `ALLOW_DDL`, DDL |
+| `API_EXPOSED_SCHEMAS` | *(detect)* | Schemas an HTTP API serves; tables created there get row level security ([Supabase](#supabase-and-other-http-apis)) |
+| `MANAGED_BACKUP_SCHEMA` | `mcp_backups` | Where managed backups are kept. Lower-case identifier, not `pg_*`; never reachable from agent SQL |
 
 In Brandlocus mode these govern only `MCP_SECRET` callers; developer tokens use their
 connection's settings (see [Per-connection permissions](#per-connection-permissions)).
@@ -635,6 +761,7 @@ connection's settings (see [Per-connection permissions](#per-connection-permissi
 | Variable | Default | Description |
 |---|---|---|
 | `STATEMENT_TIMEOUT_MS` | `15000` | Server-side cancel. Must be **below** `QUERY_TIMEOUT_SECONDS`. |
+| `MAX_STATEMENT_TIMEOUT_MS` | *(= `STATEMENT_TIMEOUT_MS`)* | Most a write call's `statement_timeout_ms` may ask for; at least `STATEMENT_TIMEOUT_MS`. The client-side timeout extends with it. |
 | `QUERY_TIMEOUT_SECONDS` | `30` | Client-side timeout |
 | `LOCK_TIMEOUT_MS` | `5000` | Lock wait |
 | `IDLE_IN_TRANSACTION_TIMEOUT_MS` | `60000` | Reap abandoned transactions |
@@ -692,7 +819,10 @@ event as a backstop.
 SQL guard), `timeout` or `error`, with `error_code`. In Brandlocus mode the same outcome,
 error code and row count go to the platform's `mcp_audit_logs`. (A failed tool call
 reaches middleware as a result flagged `isError`, not as an exception; earlier versions
-recorded every refusal and failure as a success with no row count.)
+recorded every refusal and failure as a success with no row count.) For write tools the
+`details` column holds dry run or commit, per-statement counts, batches and the backup
+name; a control plane that has not added the column yet still receives every event,
+without it.
 
 ### Errors
 
@@ -816,7 +946,7 @@ worse than failing.
 |---|---|---|
 | `tests/unit` | No | Settings, result serialization, error mapping and `retryable`, tool surface, SDK contract, per-caller instructions and `tools/list_changed` over HTTP, audit outcomes |
 | `tests/security` | No | SQL policy corpus (including the DDL allow-list and catalog rule), identifier quoting, auth, secret redaction, HTTP transport |
-| `tests/integration` | Yes | Read-only enforcement, catalog queries, CRUD, DDL, timeouts, full MCP protocol, unnamed-statement regression, guards behind PgBouncer |
+| `tests/integration` | Yes | Read-only enforcement, catalog queries, CRUD, DDL, timeouts, full MCP protocol, unnamed-statement regression, guards behind PgBouncer, transactions and dry runs, managed backups and restore, RLS on Supabase-style API schemas (`anon`/`authenticated` with default privileges) |
 
 Around 85% of the suite runs with no database, which is deliberate: the SQL policy and
 result layers are pure, so the entire security corpus runs in under a second.
@@ -842,11 +972,16 @@ app/
   sql/identifiers.py       validation and quoting                  (pure)
   db/pool.py               asyncpg pools, read-only guard, self-test
   db/execute.py            cursor-based execution, EXPLAIN
+  db/transaction.py        execute_transaction: all-or-nothing, dry runs
+  db/backups.py            managed backup schema, copies, cascade graph, restore plans
+  db/deletes.py            delete_rows with backup / batches / dry run
+  db/effects.py            triggers and FK actions a write sets off
+  db/exposure.py           API-exposed schemas, RLS on new tables there
   db/results.py            JSON coercion, row/byte/cell budgets
   catalog/                 pg_catalog queries, as (sql, params)
   context.py               AppContext, ToolDeps, multi-tenancy seam
   lifecycle.py             AppState for health probes and draining
-  tools/                   the 27 tools, as thin adapters
+  tools/                   the 32 tools, as thin adapters
   mcpsrv/server.py         composition root
   mcpsrv/auth.py           bearer middleware
   mcpsrv/middleware.py     request logging and audit outcome, per-caller instructions
@@ -914,6 +1049,18 @@ don't have.
 - **The `initialize` instructions are per session.** They are written for the caller's
   connection when the session starts and cannot be re-sent; a later permission change
   arrives as `notifications/tools/list_changed`, and `database_info` is always current.
+- **A dry run executes.** Its database effects are rolled back, but it costs what the
+  real run costs, holds the same locks while it runs, and anything a trigger does outside
+  the database is not undone.
+- **Batched deletes are not one transaction.** Each batch commits on its own; a call that
+  stops early says so. Use `execute_transaction` when the whole delete must be atomic.
+- **Cascade backups have limits.** `delete_rows(backup=true)` copies `ON DELETE CASCADE`
+  dependants up to three levels, along a tree of distinct tables; anything else is
+  refused with a pointer to `backup_query`. Rows whose reference is set to NULL are
+  reported, not copied.
+- **Row level security on new tables covers tables only.** A view or materialized view in
+  an API-exposed schema gets a warning, not a fix. Policies are not created: with RLS on
+  and no policy, the API roles see nothing until someone writes one.
 
 ---
 

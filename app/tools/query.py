@@ -213,6 +213,7 @@ async def execute_sql_impl(
     *,
     sql: str,
     limit: int | None = None,
+    statement_timeout_ms: int | None = None,
 ) -> dict[str, Any]:
     result = await execute_sql_statement(
         db,
@@ -220,6 +221,8 @@ async def execute_sql_impl(
         policy=deps.policy,
         limits=deps.limits.with_rows(limit),
         log_sql=deps.settings.log_sql,
+        statement_timeout_ms=deps.write_timeout_ms(statement_timeout_ms),
+        api_schemas=deps.api_exposed_schemas,
     )
     return result.to_dict()
 
@@ -299,9 +302,26 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
                 ge=1,
             ),
         ] = None,
+        statement_timeout_ms: Annotated[
+            int | None,
+            Field(
+                default=None,
+                ge=100,
+                description=(
+                    "Timeout for a write statement, up to the connection's maximum. "
+                    "Reads always use the default."
+                ),
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         async with error_boundary(translator, "execute_sql"):
-            return await execute_sql_impl(db_of(ctx), deps, sql=sql, limit=limit)
+            return await execute_sql_impl(
+                db_of(ctx),
+                deps,
+                sql=sql,
+                limit=limit,
+                statement_timeout_ms=statement_timeout_ms,
+            )
 
     @mcp.tool(
         name="read_table",

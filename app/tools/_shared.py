@@ -7,16 +7,19 @@ Keeps the tool adapters to a couple of lines each. Nothing here imports
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import dataclasses
+from collections.abc import Callable, Sequence
 from typing import Any
+
+from pydantic import Field
 
 from app.catalog import tables as catalog_tables
 from app.context import AppContext, ToolDeps, resolve_database
 from app.db.pool import Database
 from app.db.results import coerce_value
-from app.exceptions import IdentifierError, SchemaNotAllowedError
+from app.exceptions import IdentifierError, ReadOnlyViolationError, SchemaNotAllowedError
 from app.sql.identifiers import validate_identifier
-from app.sql.policy import SYSTEM_SCHEMAS
+from app.sql.policy import SYSTEM_SCHEMAS, validate_statement
 
 # Cap on rows returned by catalog listings. Introspection output is bounded by the shape
 # of the database rather than by user data, but a schema with 50,000 tables would still
@@ -90,6 +93,11 @@ def check_schema_allowed(schema: str, deps: ToolDeps) -> str:
         raise SchemaNotAllowedError(
             f"{schema} is a PostgreSQL system schema and is not exposed by these tools."
         )
+    if schema == deps.settings.managed_backup_schema:
+        raise SchemaNotAllowedError(
+            f"{schema} holds this server's managed backups. Use list_backups and "
+            "restore_backup rather than reading or writing it directly."
+        )
 
     allowed = deps.allowed_schemas
     if allowed and schema not in allowed:
@@ -144,6 +152,58 @@ async def require_columns(
             f"{what}: column(s) {', '.join(repr(u) for u in unknown)} do not exist on "
             f"{schema}.{table}. Available columns: {', '.join(sorted(existing))}."
         )
+
+
+def statement_timeout_field() -> Any:
+    """The optional per-call ``statement_timeout_ms`` argument of the write tools.
+
+    A module-level factory, not a local one: tool signatures use string annotations
+    (``from __future__ import annotations``), which the SDK evaluates against the tool
+    module's globals, so the name must be importable there.
+    """
+    return Field(
+        default=None,
+        ge=100,
+        description="Statement timeout for this call, up to the connection's maximum.",
+    )
+
+
+def require_writable(deps: ToolDeps) -> None:
+    """Refuse up front on a read-only connection, before any argument is looked at."""
+    if deps.policy.read_only:
+        raise ReadOnlyViolationError(
+            "this database connection is read-only, so it cannot modify data or take "
+            "backups."
+        )
+
+
+def generated_sql_guard(deps: ToolDeps) -> Callable[[str], None]:
+    """Check SQL the server generated with the caller's own policy.
+
+    Defence in depth behind catalog-validated, quoted identifiers: the caller's
+    read-only flag, schema allow-list and function rules apply to what the server builds
+    on their behalf, exactly as to SQL they write. The managed backup schema is the one
+    addition, and only here - agents cannot name it in their own SQL.
+    """
+    policy = dataclasses.replace(deps.policy, reserved_schemas=())
+    backup_schema = deps.settings.managed_backup_schema
+    if policy.allowed_schemas:
+        policy = dataclasses.replace(
+            policy, allowed_schemas=(*policy.allowed_schemas, backup_schema)
+        )
+
+    def guard(sql: str) -> None:
+        validate_statement(sql, policy)
+
+    return guard
+
+
+def created_by(deps: ToolDeps) -> str:
+    """Who took a backup, for the registry: never a secret, only identifiers."""
+    principal = deps.principal
+    if principal is None:
+        return "static-secret"
+    return f"{principal.connection_slug or principal.connection_id}:token:{principal.token_id}"
 
 
 def normalize_schema(schema: str | None, deps: ToolDeps) -> str | None:

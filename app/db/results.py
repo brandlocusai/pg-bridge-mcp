@@ -57,6 +57,8 @@ class QueryResult:
     limit: int | None = None
     affected_rows: int | None = None
     notes: list[str] = field(default_factory=list)
+    api_exposure: list[dict[str, Any]] = field(default_factory=list)
+    """What the server did or warns about because a relation is served by an HTTP API."""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -77,6 +79,8 @@ class QueryResult:
             payload["truncation_reason"] = self.truncation_reason
         if self.notes:
             payload["notes"] = self.notes
+        if self.api_exposure:
+            payload["api_exposure"] = self.api_exposure
         return payload
 
 

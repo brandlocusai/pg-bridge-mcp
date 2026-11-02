@@ -8,8 +8,8 @@ DDL, EXPLAIN ANALYZE, and what ``database_info`` reports.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
 import pytest
@@ -142,9 +142,19 @@ async def test_analyze_is_allowed_when_the_connection_enables_dangerous_tools() 
 # --- database_info ------------------------------------------------------------------------
 
 
+class _NoRowsConnection:
+    async def fetchrow(self, *_args: Any) -> None:
+        return None
+
+
 class _StatsOnlyDatabase:
     def __init__(self, *, writable: bool = False) -> None:
         self._writable = writable
+        self.facts: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def read_transaction(self) -> AsyncIterator[_NoRowsConnection]:
+        yield _NoRowsConnection()
 
     def stats(self) -> dict[str, Any]:
         counters = {"size": 1, "idle": 1, "in_use": 0, "max_size": 10, "min_size": 0}

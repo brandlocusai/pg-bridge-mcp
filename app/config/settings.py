@@ -119,6 +119,9 @@ class Settings(BaseSettings):
 
     query_timeout_seconds: int = Field(default=30, ge=1, le=3600)
     statement_timeout_ms: int = Field(default=15_000, ge=100, le=3_600_000)
+    # The most a write tool's statement_timeout_ms argument may ask for. Unset means
+    # STATEMENT_TIMEOUT_MS, i.e. a call can shorten the timeout but never extend it.
+    max_statement_timeout_ms: int | None = Field(default=None, ge=100, le=3_600_000)
     lock_timeout_ms: int = Field(default=5_000, ge=100, le=600_000)
     idle_in_transaction_timeout_ms: int = Field(default=60_000, ge=1_000)
     temp_file_limit_kb: int = Field(default=1_048_576, ge=1024)
@@ -138,6 +141,15 @@ class Settings(BaseSettings):
     # Empty means "every non-system schema". Populate to stop a read-only server from
     # happily dumping, say, an auth schema.
     allowed_schemas: str = ""
+
+    # Schemas an HTTP API (PostgREST/Supabase) serves directly. Empty means detect them
+    # from the database: pgrst.db_schemas on the authenticator role, else the Supabase
+    # default when its anon/authenticated roles exist.
+    api_exposed_schemas: str = ""
+
+    # Where backup_rows / delete_rows(backup=true) keep their copies. Created and locked
+    # down by the server; never in any allow-list.
+    managed_backup_schema: str = "mcp_backups"
 
     # --- operations -------------------------------------------------------------------
 
@@ -199,6 +211,28 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("max_statement_timeout_ms", mode="before")
+    @classmethod
+    def _blank_means_unset(cls, value: Any) -> Any:
+        # `MAX_STATEMENT_TIMEOUT_MS=` (as in .env.example) means "not set", not "0".
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("managed_backup_schema")
+    @classmethod
+    def _check_backup_schema(cls, value: str) -> str:
+        # Interpolated (quoted) into server-generated DDL, so it is held to the plainest
+        # identifier shape rather than relying on quoting alone.
+        if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", value) or value.startswith("pg_"):
+            raise ValueError(
+                "MANAGED_BACKUP_SCHEMA must be a lower-case identifier (letters, digits, "
+                "underscores) that does not start with pg_."
+            )
+        if value in ("public", "information_schema"):
+            raise ValueError("MANAGED_BACKUP_SCHEMA must be a schema of its own.")
+        return value
+
     @field_validator("mcp_path")
     @classmethod
     def _check_path(cls, value: str) -> str:
@@ -223,6 +257,15 @@ class Settings(BaseSettings):
                 f"query_timeout={self.query_timeout_seconds}s; try "
                 f"QUERY_TIMEOUT_SECONDS="
                 f"{int(self.statement_timeout_ms / 1000) + CLIENT_TIMEOUT_MARGIN_SECONDS}."
+            )
+
+        if (
+            self.max_statement_timeout_ms is not None
+            and self.max_statement_timeout_ms < self.statement_timeout_ms
+        ):
+            raise ValueError(
+                "MAX_STATEMENT_TIMEOUT_MS is the most a single call may ask for, so it must "
+                f"be at least STATEMENT_TIMEOUT_MS ({self.statement_timeout_ms})."
             )
 
         if self.max_concurrent_requests > self.database_pool_max_size:
@@ -279,6 +322,10 @@ class Settings(BaseSettings):
     @property
     def allowed_schema_list(self) -> tuple[str, ...]:
         return tuple(part.strip() for part in self.allowed_schemas.split(",") if part.strip())
+
+    @property
+    def api_exposed_schema_list(self) -> tuple[str, ...]:
+        return tuple(part.strip() for part in self.api_exposed_schemas.split(",") if part.strip())
 
     @property
     def allowed_host_list(self) -> tuple[str, ...]:

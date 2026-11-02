@@ -102,6 +102,9 @@ class Database:
         self._connect_error: str | None = None
         self._connect_task: asyncio.Task[None] | None = None
         self._closing = False
+        # Slow-changing facts about the target database (API roles, exposed schemas),
+        # cached per pool with a timestamp. See app/db/exposure.py.
+        self.facts: dict[str, tuple[float, object]] = {}
 
     # --- lifecycle --------------------------------------------------------------------
 
@@ -426,6 +429,11 @@ class Database:
     def connect_error(self) -> str | None:
         return self._connect_error
 
+    @property
+    def client_timeout(self) -> float:
+        """asyncpg's default per-call timeout; see ``client_timeout_for`` to extend it."""
+        return self._settings.client_query_timeout
+
     def stats(self) -> dict[str, dict[str, int]]:
         out: dict[str, dict[str, int]] = {}
         for name, pool in (("read", self._read_pool), ("write", self._write_pool)):
@@ -492,19 +500,52 @@ class Database:
             yield conn
 
     @contextlib.asynccontextmanager
-    async def write_transaction(self) -> AsyncIterator[asyncpg.Connection]:
+    async def write_transaction(
+        self,
+        *,
+        statement_timeout_ms: int | None = None,
+        isolation: str | None = None,
+        rollback: bool = False,
+    ) -> AsyncIterator[asyncpg.Connection]:
         """A read-write transaction on the write pool, atomic per tool call.
 
         Transactions never span MCP requests: a client that disconnects mid-call would
         otherwise leave a connection pinned in ``idle in transaction`` forever, holding
         locks and blocking VACUUM.
+
+        Args:
+            statement_timeout_ms: Overrides the session timeout for this transaction
+                only. The caller has already checked it against the administrator's
+                maximum (``ToolDeps.write_timeout_ms``).
+            isolation: An asyncpg isolation level, e.g. ``"repeatable_read"``.
+            rollback: Roll back instead of committing when the block completes: a dry
+                run. Everything inside really executed, so the counts are real.
         """
         pool = self._pool(write=True)
-        async with pool.acquire() as conn, conn.transaction():
-            await self._enter_transaction(conn, read_only=False)
-            yield conn
+        async with pool.acquire() as conn:
+            transaction = conn.transaction(isolation=isolation) if isolation else conn.transaction()
+            await transaction.start()
+            try:
+                await self._enter_transaction(
+                    conn, read_only=False, statement_timeout_ms=statement_timeout_ms
+                )
+                yield conn
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await transaction.rollback()
+                raise
+            if rollback:
+                await transaction.rollback()
+            else:
+                await transaction.commit()
 
-    async def _enter_transaction(self, conn: asyncpg.Connection, *, read_only: bool) -> None:
+    async def _enter_transaction(
+        self,
+        conn: asyncpg.Connection,
+        *,
+        read_only: bool,
+        statement_timeout_ms: int | None = None,
+    ) -> None:
         """Make the transaction's guards hold, in at most one round trip.
 
         On a direct connection the resource guards are already session settings, so only
@@ -515,11 +556,18 @@ class Database:
         read-only check rides along in the same statement.
         """
         if not self._settings.pgbouncer_transaction_mode:
+            if statement_timeout_ms is not None:
+                await conn.fetchval(
+                    "SELECT pg_catalog.set_config('statement_timeout', $1, true)",
+                    str(statement_timeout_ms),
+                )
             if read_only:
                 await self._assert_read_only(conn)
             return
 
         guards = self._transaction_guards()
+        if statement_timeout_ms is not None:
+            guards["statement_timeout"] = str(statement_timeout_ms)
         selects = [
             f"pg_catalog.set_config('{name}', ${index}, true)"
             for index, name in enumerate(guards, start=1)

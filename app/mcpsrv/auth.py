@@ -191,7 +191,13 @@ class NeonDatabaseTokenVerifier:
                   -- token lookup with "column does not exist".
                   (to_jsonb(c) ->> 'allow_ddl')::boolean as conn_allow_ddl,
                   (to_jsonb(c) ->> 'enable_dangerous_tools')::boolean
-                    as conn_enable_dangerous_tools
+                    as conn_enable_dangerous_tools,
+                  (to_jsonb(c) ->> 'max_statement_timeout_ms')::int
+                    as conn_max_statement_timeout_ms,
+                  CASE WHEN jsonb_typeof(to_jsonb(c) -> 'api_exposed_schemas') = 'array'
+                       THEN ARRAY(SELECT jsonb_array_elements_text(
+                                to_jsonb(c) -> 'api_exposed_schemas'))
+                  END as conn_api_exposed_schemas
                 FROM public.developer_tokens t
                 JOIN public.database_connections c ON c.id = t.connection_id
                 WHERE t.token_hash = $1
@@ -295,6 +301,10 @@ class NeonDatabaseTokenVerifier:
             max_result_rows=max_rows,
             allow_ddl=bool(row["conn_allow_ddl"]),
             enable_dangerous_tools=bool(row["conn_enable_dangerous_tools"]),
+            max_statement_timeout_ms=_row_value(row, "conn_max_statement_timeout_ms"),
+            api_exposed_schemas=sanitize_schema_list(
+                _row_value(row, "conn_api_exposed_schemas") or ()
+            )[0],
         )
 
         async with self._lock:
@@ -490,6 +500,14 @@ def _extract_bearer(scope: Scope) -> tuple[str | None, str | None]:
                 return None, "empty_bearer_token"
             return token, None
     return None, "missing_authorization_header"
+
+
+def _row_value(row: Any, key: str) -> Any:
+    """A column that a record (or a test's dict) may not carry; ``None`` if absent."""
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
 
 
 def _header_text(value: object) -> str | None:

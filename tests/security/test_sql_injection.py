@@ -173,7 +173,19 @@ def test_user_sql_never_reaches_conn_execute() -> None:
     change reintroduces ``execute()`` on a path that carries submitted SQL.
     """
     offenders: list[str] = []
-    for path in _iter_python_files("db/execute.py", "tools", "catalog"):
+    user_sql_paths = (
+        "db/execute.py",
+        # execute_transaction runs submitted statements; backup_query appends a
+        # submitted SELECT to CREATE TABLE ... AS; the rest build SQL around them.
+        "db/transaction.py",
+        "db/backups.py",
+        "db/deletes.py",
+        "db/exposure.py",
+        "db/effects.py",
+        "tools",
+        "catalog",
+    )
+    for path in _iter_python_files(*user_sql_paths):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if (

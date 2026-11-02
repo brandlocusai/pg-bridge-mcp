@@ -188,10 +188,14 @@ class SqlPolicy:
     Changes only what refusals tell the caller to do: a developer behind a platform
     token cannot set ALLOW_DDL, so naming it would send them after the wrong fix.
     """
+    reserved_schemas: tuple[str, ...] = ()
+    """Schemas no submitted SQL may reference, whatever the allow-list: the managed
+    backup schema, reachable only through the backup tools."""
 
     @classmethod
     def from_settings(cls, settings: object) -> SqlPolicy:
         """Build from a ``Settings`` instance without importing it (keeps this pure)."""
+        backup_schema = getattr(settings, "managed_backup_schema", None)
         return cls(
             read_only=bool(getattr(settings, "read_only", True)),
             allow_dml=not bool(getattr(settings, "read_only", True)),
@@ -199,6 +203,7 @@ class SqlPolicy:
             and bool(getattr(settings, "enable_dangerous_tools", False)),
             max_query_length=int(getattr(settings, "max_query_length", 50_000)),
             allowed_schemas=tuple(getattr(settings, "allowed_schema_list", ()) or ()),
+            reserved_schemas=(backup_schema,) if isinstance(backup_schema, str) else (),
         )
 
 
@@ -388,6 +393,8 @@ def _check_schema_target(statement: ParsedStatement, schema: str, policy: SqlPol
         raise SchemaNotAllowedError(
             f"{_name(statement)} SCHEMA {schema} is refused: it is a PostgreSQL system schema."
         )
+    if folded in {s.lower() for s in policy.reserved_schemas}:
+        raise SchemaNotAllowedError(_reserved_message(schema))
     allowed = {s.lower() for s in policy.allowed_schemas}
     if allowed and folded not in allowed:
         how = (
@@ -402,6 +409,13 @@ def _check_schema_target(statement: ParsedStatement, schema: str, policy: SqlPol
             f"nothing in it could be used through this server. Use an allowed schema, or "
             f"{how} first."
         )
+
+
+def _reserved_message(schema: str) -> str:
+    return (
+        f"{schema} holds this server's managed backups and is not reachable from SQL. "
+        "Use list_backups, backup_rows and restore_backup."
+    )
 
 
 def ddl_summary(policy: SqlPolicy) -> dict[str, object]:
@@ -454,6 +468,9 @@ def _check_schemas(statement: ParsedStatement, policy: SqlPolicy) -> None:
 
         if schema is None:
             continue
+
+        if schema in {s.lower() for s in policy.reserved_schemas}:
+            raise SchemaNotAllowedError(_reserved_message(table.schema or schema))
 
         if schema in SYSTEM_SCHEMAS and statement.writes and not policy.allow_system_schemas:
             raise SchemaNotAllowedError(

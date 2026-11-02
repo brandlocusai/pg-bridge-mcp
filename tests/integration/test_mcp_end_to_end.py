@@ -102,8 +102,15 @@ async def test_writable_server_advertises_the_write_tools(
 ) -> None:
     async with mcp_client(writable_settings) as client:
         names = {tool.name for tool in (await client.list_tools()).tools}
-        assert len(names) == 27
+        assert len(names) == 32
         assert {"insert_rows", "update_rows", "delete_rows"} <= names
+        assert {
+            "execute_transaction",
+            "backup_rows",
+            "backup_query",
+            "list_backups",
+            "restore_backup",
+        } <= names
 
 
 # --- the agent's discovery workflow ----------------------------------------------------
@@ -406,3 +413,38 @@ async def test_health_endpoints_work_alongside_the_mcp_endpoint(
     # The read-only guard was proven against this database at startup.
     assert body["read_only_guard_verified"] is True
     assert "read" in body["pools"]
+
+
+# --- safe writes, over the wire ---------------------------------------------------------
+
+
+async def test_execute_transaction_dry_run_and_failure_over_the_wire(
+    writable_settings: Settings, pg_schema: str
+) -> None:
+    """The structured dry-run result and the failed-statement error both survive the SDK's
+    wire format, which is what an agent actually branches on."""
+    s = pg_schema
+    async with mcp_client(writable_settings) as client:
+        preview = await client.call_tool(
+            "execute_transaction",
+            {
+                "statements": [f"DELETE FROM {s}.order_items", f"DELETE FROM {s}.orders"],
+                "dry_run": True,
+            },
+        )
+        body = result_json(preview)
+        assert body["dry_run"] is True and body["committed"] is False
+        assert [st["affected_rows"] for st in body["statements"]] == [4, 4]
+
+        failed = await client.call_tool(
+            "execute_transaction",
+            {"statements": [f"DELETE FROM {s}.order_items", f"TRUNCATE {s}.orders"]},
+        )
+        assert failed.is_error
+        error = result_json(failed)
+        assert error["error"] == "dangerous_statement"
+        assert error["failed_statement"] == 2
+        assert error["retryable"] is False
+
+        count = await client.call_tool("count_rows", {"schema": s, "table": "order_items"})
+        assert result_json(count)["count"] == 4  # nothing ran

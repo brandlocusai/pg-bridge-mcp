@@ -41,6 +41,7 @@ from app.exceptions import (
     PoolSaturatedError,
     PostgresMCPError,
     QueryTimeoutError,
+    StatementFailed,
 )
 from app.observability.redact import Redactor
 
@@ -256,8 +257,16 @@ class ErrorTranslator:
         self._include_detail = include_detail
 
     def to_tool_error(self, exc: BaseException, *, tool: str) -> ToolError:
+        failed_statement: int | None = None
+        if isinstance(exc, StatementFailed):
+            failed_statement, exc = exc.index, exc.original
         code, message, detail = self.classify(exc)
         payload = error_payload(code, message)
+        if failed_statement is not None:
+            # Which statement of a multi-statement call failed; the whole call was rolled
+            # back, so nothing before it took effect either.
+            payload["failed_statement"] = failed_statement
+            payload["rolled_back"] = True
         if detail and self._include_detail:
             payload["detail"] = detail
 
