@@ -330,8 +330,10 @@ Administrators can monitor AI agent interactions in real time:
 3. Inspect:
    - Developer email and token ID.
    - Target database accessed.
-   - MCP tool called (e.g. `list_tables`, `execute_query`, `describe_table`).
-   - Execution duration and status (`success`, `rejected`, `timeout`).
+   - MCP tool called (e.g. `list_tables`, `execute_sql`, `describe_table`) and the SQL it ran.
+   - Execution duration, rows returned or affected, and status: `success`, `policy_violation`
+     (refused by the SQL guard before reaching the database), `timeout`, or `error`, with the
+     error code (for example `schema_not_allowed` or `undefined_table`).
 
 ---
 

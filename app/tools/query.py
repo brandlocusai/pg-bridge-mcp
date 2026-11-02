@@ -250,9 +250,9 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
     if is_multi_tenant:
         write_note = (
             "SELECT is always accepted. INSERT, UPDATE and DELETE are accepted if your "
-            "assigned database connection has write access enabled; CREATE, ALTER and "
-            "DROP only if it also allows schema changes (DDL). database_info shows "
-            "which apply to you."
+            "assigned database connection has write access enabled; CREATE and DROP, and "
+            "a fixed set of ALTER TABLE forms, only if it also allows schema changes "
+            "(DDL). database_info lists exactly what applies to you."
         )
         read_only_hint = False
     else:

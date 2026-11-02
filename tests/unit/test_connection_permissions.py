@@ -143,17 +143,64 @@ async def test_analyze_is_allowed_when_the_connection_enables_dangerous_tools() 
 
 
 class _StatsOnlyDatabase:
+    def __init__(self, *, writable: bool = False) -> None:
+        self._writable = writable
+
     def stats(self) -> dict[str, Any]:
-        return {}
+        counters = {"size": 1, "idle": 1, "in_use": 0, "max_size": 10, "min_size": 0}
+        return {"read": counters, **({"write": counters} if self._writable else {})}
+
+    def pool_modes(self) -> dict[str, Any]:
+        modes: dict[str, Any] = {"read": {"read_only": True, "guard_verified": True}}
+        if self._writable:
+            modes["write"] = {"read_only": False}
+        return modes
 
 
-async def _server_policy(monkeypatch: pytest.MonkeyPatch, deps: ToolDeps) -> dict[str, Any]:
+async def _database_info(
+    monkeypatch: pytest.MonkeyPatch, deps: ToolDeps, *, writable: bool = False
+) -> dict[str, Any]:
     async def no_catalog(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {}
 
     monkeypatch.setattr(database_tools, "fetch_one", no_catalog)
-    info = await database_tools.database_info_impl(_StatsOnlyDatabase(), deps)  # type: ignore[arg-type]
-    return info["server_policy"]
+    db = _StatsOnlyDatabase(writable=writable)
+    return await database_tools.database_info_impl(db, deps)  # type: ignore[arg-type]
+
+
+async def _server_policy(monkeypatch: pytest.MonkeyPatch, deps: ToolDeps) -> dict[str, Any]:
+    return (await _database_info(monkeypatch, deps))["server_policy"]
+
+
+async def test_database_info_reports_read_only_per_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The report: ``transaction_read_only: "on"`` beside ``read_only: false``. The
+    session-level value is always the read pool's, so it is reported per pool instead."""
+    with acting_as(_principal(read_only=False)):
+        info = await _database_info(monkeypatch, _deps(), writable=True)
+
+    assert "transaction_read_only" not in info
+    assert info["server_policy"]["read_only"] is False
+    assert info["pools"]["read"]["read_only"] is True
+    assert info["pools"]["write"]["read_only"] is False
+    assert info["pools"]["read"]["size"] == 1  # counters are still there
+
+
+async def test_database_info_states_the_ddl_the_guard_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.sql.policy import SUPPORTED_ALTER_FORMS
+
+    principal = _principal(
+        allow_ddl=True, enable_dangerous_tools=True, connection_slug="supabase-normal"
+    )
+    with acting_as(principal):
+        policy = await _server_policy(monkeypatch, _deps())
+
+    assert policy["connection"] == "supabase-normal"
+    assert policy["ddl"]["enabled"] is True
+    assert policy["ddl"]["alter"] == list(SUPPORTED_ALTER_FORMS)
+    assert "public" in policy["ddl"]["create_drop_schema"]
+    assert any("GRANT" in item for item in policy["ddl"]["never_permitted"])
 
 
 async def test_database_info_reports_the_connections_policy(

@@ -14,7 +14,7 @@ import asyncpg
 import pytest
 
 from app.db.pool import SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_READ_ONLY, Database
-from app.exceptions import DatabaseUnavailableError
+from app.exceptions import ReadOnlyViolationError
 
 pytestmark = [pytest.mark.integration, pytest.mark.security]
 
@@ -94,7 +94,9 @@ async def test_a_read_only_server_has_no_write_pool(read_only_db: Database) -> N
     anywhere in the process that could write."""
     assert "write" not in read_only_db.stats()
 
-    with pytest.raises(DatabaseUnavailableError, match="read-only mode"):
+    # A deterministic refusal, so read_only_violation (retryable: false) rather than a
+    # connection failure an agent would be told to retry.
+    with pytest.raises(ReadOnlyViolationError, match="read-only"):
         async with read_only_db.write_transaction():
             pass
 

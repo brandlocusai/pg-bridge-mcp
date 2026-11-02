@@ -89,8 +89,81 @@ _REFUSED_FUNCTIONS: dict[str, str] = {
     "pg_sleep_until": "holds a connection open without doing work",
 }
 
-# Schemas an agent has no business reading, even when ALLOWED_SCHEMAS is unset.
+# System schemas: never writable, never an allow-list entry, never a CREATE/DROP target.
 SYSTEM_SCHEMAS = frozenset({"pg_catalog", "information_schema", "pg_toast"})
+
+# The system schemas a SELECT may read, whatever ALLOWED_SCHEMAS says. They hold metadata
+# rather than user data, PostgreSQL filters information_schema by the role's privileges,
+# and pg_catalog is on every search_path, so refusing only its *qualified* spelling (as
+# this server used to) blocked `pg_catalog.pg_class` while `pg_class` went through.
+READABLE_CATALOG_SCHEMAS = frozenset({"pg_catalog", "information_schema"})
+
+# Catalog relations that hold credentials or copies of user data. Refused whether or not
+# the name is qualified, because pg_catalog is searched first either way. PostgreSQL
+# already hides most of these from ordinary roles; this matters when the configured role
+# is a superuser, as it often is on self-hosted platforms.
+_PROTECTED_CATALOG_RELATIONS: dict[str, str] = {
+    "pg_authid": "holds role password hashes",
+    "pg_shadow": "holds role password hashes",
+    "pg_user_mapping": "holds credentials for foreign servers",
+    "pg_user_mappings": "holds credentials for foreign servers",
+    "pg_subscription": "holds replication connection strings, which can include passwords",
+    "pg_statistic": "holds sampled values from every table's columns",
+    "pg_statistic_ext_data": "holds sampled values from every table's columns",
+    "pg_largeobject": "holds the contents of large objects",
+    "pg_hba_file_rules": "exposes the server's authentication configuration",
+    "pg_ident_file_mappings": "exposes the server's authentication configuration",
+    "pg_file_settings": "exposes the server's configuration files",
+}
+
+# ALTER actions accepted once DDL is enabled, per object kind. An allow-list, like the
+# rest of this module: ALTER forms not named here (SET SCHEMA, SET UNLOGGED, OWNER TO,
+# ATTACH PARTITION, ...) are refused even with DDL on.
+_ALTER_ACTIONS: dict[str, frozenset[str]] = {
+    "TABLE": frozenset(
+        {
+            "enable_rls",
+            "disable_rls",
+            "add_column",
+            "drop_column",
+            "add_constraint",
+            "drop_constraint",
+            "enable_trigger",
+            "disable_trigger",
+            "alter_column",
+            "rename_column",
+            "rename",
+        }
+    ),
+    "VIEW": frozenset({"rename"}),
+    "INDEX": frozenset({"rename"}),
+}
+
+# The same allow-list, written for people. database_info and the server instructions are
+# built from these, so the guard and what agents are told cannot drift apart.
+SUPPORTED_ALTER_FORMS: tuple[str, ...] = (
+    "ALTER TABLE ... ENABLE | DISABLE ROW LEVEL SECURITY",
+    "ALTER TABLE ... ADD | DROP COLUMN ...",
+    "ALTER TABLE ... ADD | DROP CONSTRAINT ...",
+    "ALTER TABLE ... ENABLE | DISABLE TRIGGER <name> | USER",
+    "ALTER TABLE ... ALTER COLUMN ...",
+    "ALTER TABLE ... RENAME [COLUMN ...] TO ...",
+    "ALTER VIEW | INDEX ... RENAME TO ...",
+)
+
+NEVER_PERMITTED: tuple[str, ...] = (
+    "GRANT, REVOKE",
+    "CREATE / ALTER / DROP ROLE or USER",
+    "ALTER SYSTEM",
+    "ALTER DEFAULT PRIVILEGES",
+    "OWNER TO (ownership changes)",
+    "CREATE / DROP DATABASE",
+    "TRUNCATE, COPY, LOCK, CALL, DO, SET / RESET",
+)
+
+_NEVER_DDL_OBJECTS: dict[str, str] = {
+    "DATABASE": "creating or dropping a whole database is not a schema change this server makes",
+}
 
 
 @dataclass(frozen=True)
@@ -245,6 +318,7 @@ def _check_write_allowed(statement: ParsedStatement, policy: SqlPolicy) -> None:
                 f"{_name(statement)} changes the database schema, which requires both "
                 "ALLOW_DDL and ENABLE_DANGEROUS_TOOLS to be enabled."
             )
+        _check_ddl_shape(statement, policy)
         return
 
     if statement.kind in _DML_KINDS:
@@ -272,6 +346,83 @@ def _check_write_allowed(statement: ParsedStatement, policy: SqlPolicy) -> None:
     )
 
 
+def _check_ddl_shape(statement: ParsedStatement, policy: SqlPolicy) -> None:
+    """What a DDL statement acts on, once DDL as a whole is enabled.
+
+    Separate from the table-reference check because the dangerous targets here are not
+    tables: a schema or a database name never appears as a schema-qualified table, which
+    is how ``DROP SCHEMA auth CASCADE`` and ``DROP DATABASE`` used to pass.
+    """
+    kind = statement.object_kind or ""
+    reason = _NEVER_DDL_OBJECTS.get(kind)
+    if reason is not None:
+        raise SqlPolicyError(
+            f"{_name(statement)} {kind} is never permitted by this server: {reason}."
+        )
+
+    for schema in statement.schema_targets:
+        _check_schema_target(statement, schema, policy)
+
+    if statement.kind is StatementKind.ALTER:
+        permitted = _ALTER_ACTIONS.get(kind, frozenset())
+        refused = [a for a in statement.alter_actions if a not in permitted]
+        if refused or not statement.alter_actions:
+            target = f"ALTER {kind}" if kind else "ALTER"
+            actions = ", ".join(refused) or "unrecognised action"
+            raise SqlPolicyError(
+                f"this form of {target} is not supported ({actions}). Supported ALTER "
+                f"forms: {'; '.join(SUPPORTED_ALTER_FORMS)}."
+            )
+
+
+def _check_schema_target(statement: ParsedStatement, schema: str, policy: SqlPolicy) -> None:
+    """CREATE/DROP SCHEMA may only name a schema this connection is allowed to use.
+
+    Refused rather than letting the allow-list follow: a schema created outside the list
+    could never be used through this server anyway (the session that triggered this
+    created ``backup`` and was then refused ``CREATE TABLE backup.x``), and DROP SCHEMA
+    outside it would let an agent delete schemas it cannot even read.
+    """
+    folded = schema.lower()
+    if folded in SYSTEM_SCHEMAS or folded.startswith("pg_"):
+        raise SchemaNotAllowedError(
+            f"{_name(statement)} SCHEMA {schema} is refused: it is a PostgreSQL system schema."
+        )
+    allowed = {s.lower() for s in policy.allowed_schemas}
+    if allowed and folded not in allowed:
+        how = (
+            "ask an administrator to add it to the connection's Allowed Schemas in the "
+            "Brandlocus dashboard"
+            if policy.platform_managed
+            else "add it to ALLOWED_SCHEMAS"
+        )
+        raise SchemaNotAllowedError(
+            f"{_name(statement)} SCHEMA {schema} is refused: {schema!r} is not in this "
+            f"connection's allowed schemas ({', '.join(policy.allowed_schemas)}), so "
+            f"nothing in it could be used through this server. Use an allowed schema, or "
+            f"{how} first."
+        )
+
+
+def ddl_summary(policy: SqlPolicy) -> dict[str, object]:
+    """What DDL this policy accepts, in the words database_info and the instructions use."""
+    if not policy.allow_ddl or policy.read_only:
+        return {"enabled": False, "never_permitted": list(NEVER_PERMITTED)}
+    schemas = (
+        f"only for schemas in allowed_schemas ({', '.join(policy.allowed_schemas)})"
+        if policy.allowed_schemas
+        else "for any non-system schema"
+    )
+    return {
+        "enabled": True,
+        "create_drop": "CREATE / DROP of objects such as tables, views, indexes, sequences "
+        "and types; schema-qualified names must be in allowed_schemas",
+        "create_drop_schema": f"CREATE / DROP SCHEMA {schemas}",
+        "alter": list(SUPPORTED_ALTER_FORMS),
+        "never_permitted": list(NEVER_PERMITTED),
+    }
+
+
 def _check_functions(statement: ParsedStatement) -> None:
     for name in statement.functions:
         reason = _REFUSED_FUNCTIONS.get(name)
@@ -291,15 +442,34 @@ def _check_schemas(statement: ParsedStatement, policy: SqlPolicy) -> None:
     control; this catches the common case early and with a clear message.
     """
     for table in statement.tables:
-        if table.schema is None:
+        schema = table.schema.lower() if table.schema else None
+        relation = table.name.lower()
+
+        # Credential-bearing catalogs, qualified or not: pg_catalog is searched first.
+        if schema in (None, "pg_catalog") and relation in _PROTECTED_CATALOG_RELATIONS:
+            raise SchemaNotAllowedError(
+                f"{table} is not readable through this server: it "
+                f"{_PROTECTED_CATALOG_RELATIONS[relation]}."
+            )
+
+        if schema is None:
             continue
-        schema = table.schema.lower()
+
+        if schema in SYSTEM_SCHEMAS and statement.writes and not policy.allow_system_schemas:
+            raise SchemaNotAllowedError(
+                f"the {table.schema} schema is a system schema: it can be read, never written."
+            )
+
+        if schema in READABLE_CATALOG_SCHEMAS:
+            # Metadata, filtered by PostgreSQL's own privileges; exempt from the
+            # allow-list, which governs user data.
+            continue
 
         if schema in SYSTEM_SCHEMAS and not policy.allow_system_schemas:
             raise SchemaNotAllowedError(
-                f"the {table.schema} schema is not readable through this tool. "
-                "Use the dedicated introspection tools (list_tables, describe_table, "
-                "list_indexes, ...) instead of querying system catalogs directly."
+                f"the {table.schema} schema is not readable through this server. Query "
+                "pg_catalog or information_schema, or use the introspection tools "
+                "(list_tables, describe_table, ...)."
             )
 
         if policy.allowed_schemas and schema not in {s.lower() for s in policy.allowed_schemas}:
@@ -341,17 +511,32 @@ def _unknown_statement_error(statement: ParsedStatement) -> SqlPolicyError:
         "NOTIFY": "LISTEN/NOTIFY require session state this server does not maintain.",
         "CHECKPOINT": "CHECKPOINT is a server-level operation and is not permitted.",
         "COMMENT": "COMMENT modifies object metadata and is not permitted.",
+        # Never permitted, in any configuration: enabling DDL does not change these.
+        "ALTER ROLE": "ALTER ROLE changes database roles and is never permitted.",
+        "CREATE ROLE": "CREATE ROLE creates database roles and is never permitted.",
+        "DROP ROLE": "DROP ROLE removes database roles and is never permitted.",
+        "ALTER SYSTEM": "ALTER SYSTEM changes server configuration and is never permitted.",
+        "ALTER DEFAULT PRIVILEGES": (
+            "ALTER DEFAULT PRIVILEGES changes database permissions and is never permitted."
+        ),
+        "OWNER TO": "changing an object's owner is never permitted.",
+        "ALTER": (
+            "this form of ALTER is not supported. With schema changes (DDL) enabled, the "
+            "supported forms are: " + "; ".join(SUPPORTED_ALTER_FORMS) + ". Issue one "
+            "ALTER action per statement."
+        ),
     }
     if hint and hint in targeted:
         return SqlPolicyError(targeted[hint])
     if hint:
         return SqlPolicyError(
             f"{hint} is not a statement this server supports. Only SELECT queries "
-            "(and, when enabled, INSERT/UPDATE/DELETE) are accepted."
+            "(and, when enabled, INSERT/UPDATE/DELETE and schema changes) are accepted."
         )
     return SqlPolicyError(
         "this statement is not one the server can analyse, so it is refused. "
-        "Only SELECT queries (and, when enabled, INSERT/UPDATE/DELETE) are accepted."
+        "Only SELECT queries (and, when enabled, INSERT/UPDATE/DELETE and schema changes) "
+        "are accepted."
     )
 
 

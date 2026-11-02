@@ -48,6 +48,21 @@ class Principal:
         """DDL needs a writable connection and both of its switches, like the env flags."""
         return not self.read_only and self.allow_ddl and self.enable_dangerous_tools
 
+    def policy_fingerprint(self) -> tuple[object, ...]:
+        """Everything an administrator can change that alters what this caller may do.
+
+        Compared across requests to notice a permission change mid-session, which is what
+        triggers ``notifications/tools/list_changed``.
+        """
+        return (
+            self.connection_id,
+            self.read_only,
+            self.ddl_enabled,
+            self.enable_dangerous_tools,
+            self.allowed_schemas,
+            self.statement_timeout_ms,
+        )
+
 
 class ToolDeps:
     """Everything the tool implementations need, resolved dynamically per caller.
@@ -95,6 +110,11 @@ class ToolDeps:
                 platform_managed=True,
             )
         return self._static_policy
+
+    @property
+    def principal(self) -> Principal | None:
+        """The platform caller for this request, or ``None`` for a static-secret caller."""
+        return current_principal.get()
 
     @property
     def allowed_schemas(self) -> tuple[str, ...]:

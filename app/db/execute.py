@@ -92,8 +92,7 @@ async def run_read_query(
         # not expose.
         statement = await conn.prepare(sql)
         columns = _columns_from_attributes(statement)
-        cursor = await statement.cursor(*params)
-        rows = await cursor.fetch(limits.max_rows + 1)
+        rows = await _fetch_bounded(statement, params, limits.max_rows + 1)
         result = build_result(
             columns or _columns_from_rows(rows),
             rows,
@@ -106,6 +105,30 @@ async def run_read_query(
     if log_sql:
         log.debug("query_executed", sql=truncate_sql(sql), row_count=result.row_count)
     return result
+
+
+async def _fetch_bounded(statement: Any, params: Sequence[Any], count: int) -> list[Any]:
+    """Pull at most ``count`` rows through a server-side cursor, in one round trip.
+
+    Iterates the cursor rather than awaiting it, and that choice is load-bearing. With
+    the statement cache off (``PGBOUNCER_TRANSACTION_MODE``), ``prepare()`` uses the
+    *unnamed* statement. If the result has a type asyncpg has not yet seen on this
+    connection (an enum, a domain, an extension type), asyncpg runs its own
+    type-introspection query on that same unnamed statement, overwriting ours, and
+    marks ours "unprepared". The iterator's first batch goes through ``bind_execute``,
+    which re-sends Parse for an unprepared statement. ``await statement.cursor()`` goes
+    through ``bind``, which does not, so it bound the introspection query instead and
+    failed with "bind message supplies 0 parameters, but prepared statement "" requires
+    1" - on the first query per connection to touch such a type, and never on a retry.
+    """
+    rows: list[Any] = []
+    async for record in statement.cursor(*params, prefetch=count):
+        rows.append(record)
+        if len(rows) >= count:
+            # Stop here rather than let the iterator ask for another batch. The portal
+            # left open is closed by the transaction ending.
+            break
+    return rows
 
 
 async def execute_sql_statement(

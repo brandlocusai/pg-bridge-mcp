@@ -18,13 +18,16 @@ defeats read-only mode:
 from __future__ import annotations
 
 import enum
+import itertools
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import cast
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError, SqlglotError
+from sqlglot.tokenizer_core import Token, TokenType
 
 DIALECT = "postgres"
 
@@ -170,6 +173,20 @@ class ParsedStatement:
     locking: bool = False
     """``SELECT ... FOR UPDATE/SHARE``, which takes row locks."""
 
+    object_kind: str | None = None
+    """For CREATE/DROP/ALTER: what kind of object (``TABLE``, ``SCHEMA``, ``DATABASE``)."""
+
+    schema_targets: tuple[str, ...] = ()
+    """For CREATE/DROP SCHEMA: the schemas created or dropped.
+
+    Kept apart from ``tables`` because a schema is not a table reference, and treating
+    it as one is how ``DROP SCHEMA auth CASCADE`` used to pass an allow-list of
+    ``public``: the target carried no schema-qualified table name, so nothing checked it.
+    """
+
+    alter_actions: tuple[str, ...] = ()
+    """For ALTER: one normalised name per action, e.g. ``add_column``, ``enable_rls``."""
+
     detail: dict[str, str] = field(default_factory=dict)
 
 
@@ -228,12 +245,27 @@ def parse_single(sql: str) -> ParsedStatement:
 
 def describe(node: exp.Expression) -> ParsedStatement:
     """Extract policy-relevant facts from one statement AST."""
+    if isinstance(node, exp.Command):
+        recognised = _alter_table_command(node)
+        if recognised is not None:
+            return recognised
+
     kind = _root_kind(node)
     command_hint = _command_hint(node) if kind is StatementKind.UNKNOWN else None
 
     selects_into = bool(node.find(exp.Into))
     writes = _has_write_node(node) or selects_into
     locking = bool(node.find(exp.Lock)) and kind is StatementKind.SELECT
+
+    object_kind: str | None = None
+    schema_targets: tuple[str, ...] = ()
+    alter_actions: tuple[str, ...] = ()
+    if isinstance(node, (exp.Create, exp.Drop, exp.Alter)):
+        object_kind = str(node.args.get("kind") or "").upper() or None
+    if object_kind == "SCHEMA":
+        schema_targets = _schema_targets(node)
+    if isinstance(node, exp.Alter):
+        alter_actions = tuple(_alter_action(action) for action in node.args.get("actions") or ())
 
     return ParsedStatement(
         kind=kind,
@@ -244,7 +276,151 @@ def describe(node: exp.Expression) -> ParsedStatement:
         command_hint=command_hint,
         selects_into=selects_into,
         locking=locking,
+        object_kind=object_kind,
+        schema_targets=schema_targets,
+        alter_actions=alter_actions,
     )
+
+
+def _schema_targets(node: exp.Expression) -> tuple[str, ...]:
+    """The schema names a CREATE/DROP SCHEMA acts on.
+
+    sqlglot represents each as a ``Table`` whose *schema* part (``db``) is the name and
+    whose table part is empty, which is why the table-reference walk never saw them.
+    """
+    candidates = [node.this] if isinstance(node, exp.Create) else node.args.get("tables") or []
+    names: list[str] = []
+    for target in candidates:
+        if isinstance(target, exp.Table):
+            name = target.db or target.name
+            if name:
+                names.append(name)
+    return tuple(names)
+
+
+def _alter_action(action: exp.Expression) -> str:
+    """Normalise one sqlglot ALTER action to the name the policy allow-lists.
+
+    Anything not named here becomes its class name, which the policy does not list and
+    therefore refuses: new sqlglot action types fail closed.
+    """
+    if isinstance(action, exp.ColumnDef):
+        return "add_column"
+    if isinstance(action, exp.AddConstraint):
+        return "add_constraint"
+    if isinstance(action, exp.Drop):
+        dropped = str(action.args.get("kind") or "").upper()
+        return {"COLUMN": "drop_column", "CONSTRAINT": "drop_constraint"}.get(
+            dropped, f"drop_{dropped.lower() or 'unknown'}"
+        )
+    if isinstance(action, exp.AlterColumn):
+        return "alter_column"
+    if isinstance(action, exp.RenameColumn):
+        return "rename_column"
+    if isinstance(action, exp.AlterRename):
+        return "rename"
+    return type(action).__name__.lower()
+
+
+# ALTER TABLE forms sqlglot does not model (it returns them as an opaque Command), which
+# are recognised here by an exact token grammar. Keyword sequence -> action name. The
+# grammar admits one action per statement and nothing else, so anything unexpected -
+# a second action, an OWNER TO, a SET SCHEMA - is not recognised and stays refused.
+_ALTER_TABLE_COMMAND_ACTIONS: dict[tuple[str, ...], str] = {
+    ("ENABLE", "ROW", "LEVEL", "SECURITY"): "enable_rls",
+    ("DISABLE", "ROW", "LEVEL", "SECURITY"): "disable_rls",
+    ("ENABLE", "TRIGGER"): "enable_trigger",
+    ("DISABLE", "TRIGGER"): "disable_trigger",
+}
+
+_UNQUOTED_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
+
+
+def _alter_table_command(node: exp.Command) -> ParsedStatement | None:
+    """Recognise ``ALTER TABLE [IF EXISTS] [ONLY] name <action>`` for the forms above.
+
+    Returns ``None`` for anything that does not match exactly, which leaves the statement
+    classified as UNKNOWN and therefore refused.
+    """
+    text = node.sql(dialect=DIALECT)
+    try:
+        tokens = sqlglot.Dialect.get_or_raise(DIALECT).tokenize(text)
+    except SqlglotError:
+        return None
+    words = [t for t in tokens if t.token_type is not TokenType.SEMICOLON]
+
+    def keyword(index: int) -> str:
+        if index >= len(words) or words[index].token_type is TokenType.IDENTIFIER:
+            return ""  # a quoted identifier is never a keyword
+        return words[index].text.upper()
+
+    if keyword(0) != "ALTER" or keyword(1) != "TABLE":
+        return None
+    pos = 2
+    if keyword(pos) == "IF" and keyword(pos + 1) == "EXISTS":
+        pos += 2
+    if keyword(pos) == "ONLY":
+        pos += 1
+
+    table, pos = _qualified_name(words, pos)
+    if table is None:
+        return None
+    if pos < len(words) and words[pos].token_type is TokenType.STAR:
+        pos += 1  # "name *": include descendant tables, PostgreSQL's default anyway
+
+    for sequence, action in _ALTER_TABLE_COMMAND_ACTIONS.items():
+        end = pos + len(sequence)
+        if tuple(keyword(i) for i in range(pos, end)) != sequence:
+            continue
+        rest = words[end:]
+        if action.endswith("_trigger"):
+            # Exactly one trigger name, or USER (every non-internal trigger). ALL is
+            # deliberately not accepted: it includes the internal triggers that enforce
+            # foreign keys, so disabling it switches off referential integrity.
+            if len(rest) != 1 or not _is_trigger_target(rest[0]):
+                return None
+        elif rest:
+            return None
+        return ParsedStatement(
+            kind=StatementKind.ALTER,
+            writes=True,
+            sql=text,
+            tables=(table,),
+            object_kind="TABLE",
+            alter_actions=(action,),
+        )
+    return None
+
+
+def _is_trigger_target(token: Token) -> bool:
+    """A quoted trigger name, an unquoted one, or USER - never ALL."""
+    if token.token_type is TokenType.IDENTIFIER:
+        return True
+    word = token.text.upper()
+    return word == "USER" or (word != "ALL" and bool(_UNQUOTED_IDENTIFIER.match(token.text)))
+
+
+def _qualified_name(words: list[Token], pos: int) -> tuple[TableRef | None, int]:
+    """Read ``name`` or ``schema.name`` at ``pos``; unquoted parts fold to lower case."""
+    parts: list[str] = []
+    while True:
+        if pos >= len(words):
+            return None, pos
+        token = words[pos]
+        if token.token_type is TokenType.IDENTIFIER:
+            parts.append(token.text)
+        elif _UNQUOTED_IDENTIFIER.match(token.text):
+            parts.append(token.text.lower())
+        else:
+            return None, pos
+        pos += 1
+        if pos < len(words) and words[pos].token_type is TokenType.DOT and len(parts) < 2:
+            pos += 1
+            continue
+        break
+    if len(parts) == 2:
+        return TableRef(schema=parts[0], name=parts[1]), pos
+    return TableRef(schema=None, name=parts[0]), pos
 
 
 def _root_kind(node: exp.Expression) -> StatementKind:
@@ -280,13 +456,33 @@ def _command_hint(node: exp.Expression) -> str | None:
     """
     if not isinstance(node, exp.Command):
         return None
+    rendered = node.sql(dialect=DIALECT).strip()
     keyword = str(node.this or "").strip().lower()
     if not keyword:
-        rendered = node.sql(dialect=DIALECT).strip()
         keyword = rendered.split(None, 1)[0].lower() if rendered else ""
     if not keyword:
         return None
+    if keyword in ("alter", "create", "drop"):
+        return _privilege_hint(keyword.upper(), rendered.upper().split())
     return _COMMAND_HINTS.get(keyword, keyword.upper())
+
+
+def _privilege_hint(verb: str, words: list[str]) -> str:
+    """Name role, system, privilege and ownership changes specifically.
+
+    These are refused in every configuration, so the message should say so rather than
+    suggest that enabling DDL would help.
+    """
+    second = words[1] if len(words) > 1 else ""
+    if second in ("ROLE", "USER", "GROUP"):
+        return f"{verb} ROLE"
+    if verb == "ALTER" and second == "SYSTEM":
+        return "ALTER SYSTEM"
+    if verb == "ALTER" and second == "DEFAULT":
+        return "ALTER DEFAULT PRIVILEGES"
+    if any(a == "OWNER" and b == "TO" for a, b in itertools.pairwise(words)):
+        return "OWNER TO"
+    return verb
 
 
 def _tables(node: exp.Expression) -> tuple[TableRef, ...]:

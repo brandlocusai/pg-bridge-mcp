@@ -22,11 +22,14 @@ run-once guard, and getting the anyio cancel-scope nesting right. No benefit, re
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.subscriptions import InMemorySubscriptionBus, SubscriptionBus, ToolsListChanged
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -35,15 +38,21 @@ from starlette.responses import JSONResponse
 from app.api.health import make_liveness, make_readiness
 from app.config.logging import get_logger
 from app.config.settings import Capability, Settings, enabled_capabilities
-from app.context import AppContext, ToolDeps, current_principal
+from app.context import AppContext, Principal, ToolDeps, current_principal
 from app.db.manager import MultiTenantDatabaseManager
 from app.db.pool import Database
+from app.exceptions import ReadOnlyViolationError
 from app.lifecycle import AppState
 from app.mcpsrv.auth import BearerAuthMiddleware, NeonDatabaseTokenVerifier, StaticSecretVerifier
-from app.mcpsrv.errors import ErrorTranslator
-from app.mcpsrv.middleware import build_concurrency_limiter, build_request_logger
+from app.mcpsrv.errors import ErrorTranslator, error_payload
+from app.mcpsrv.middleware import (
+    build_concurrency_limiter,
+    build_request_logger,
+    build_session_policy,
+)
 from app.observability.audit import PlatformAuditLogger
 from app.observability.redact import Redactor
+from app.sql.policy import ddl_summary
 from app.tools import crud, database, diagnostics, query, schema
 from app.version import VERSION
 
@@ -64,17 +73,30 @@ REGISTRARS: tuple[tuple[Capability, Registrar], ...] = (
 )
 
 
-def server_instructions(settings: Settings) -> str:
-    """Guidance handed to the client once, at initialize.
+def server_instructions(settings: Settings, deps: ToolDeps | None = None) -> str:
+    """Guidance handed to the client once per session, at ``initialize``.
 
     Put here rather than repeated across 27 tool descriptions: this text is sent a single
     time per session, while tool descriptions are re-sent with every request. It is also
-    where the *server's* constraints belong, since they are properties of the deployment
-    rather than of any one tool.
+    where the *caller's* constraints belong.
+
+    Built from the caller's live policy - the same ``SqlPolicy`` the guard enforces -
+    rather than from this server's environment. In platform mode the environment says
+    nothing about a developer's connection, which is how a writable connection used to be
+    greeted with "PostgreSQL MCP server (read-only)". ``deps`` resolves the caller from
+    the request context; without it the static-secret policy applies.
     """
-    mode = "read-only" if settings.read_only else "read-write"
+    deps = deps or ToolDeps.from_settings(settings, enabled_capabilities(settings))
+    policy = deps.policy
+    principal = deps.principal
+    ddl = ddl_summary(policy)
+
+    mode = "read-only" if policy.read_only else "read-write"
+    if ddl["enabled"]:
+        mode += ", schema changes enabled"
+    connection = f" - connection '{principal.connection_slug}'" if principal else ""
     lines = [
-        f"PostgreSQL MCP server ({mode}).",
+        f"PostgreSQL MCP server ({mode}){connection}.",
         "",
         "Recommended workflow for an unfamiliar database:",
         "  1. list_schemas       - find the schemas",
@@ -89,64 +111,99 @@ def server_instructions(settings: Settings) -> str:
         "  execute_sql  - joins, aggregates, window functions, anything else.",
         "",
         "Server-side limits, enforced regardless of what is requested:",
-        f"  - results are capped at {settings.max_result_rows} rows and "
-        f"{settings.max_result_bytes} bytes; check the 'truncated' field before drawing "
+        f"  - results are capped at {deps.limits.max_rows} rows and "
+        f"{deps.limits.max_bytes} bytes; check the 'truncated' field before drawing "
         "conclusions from a result set",
-        f"  - queries are cancelled after {settings.statement_timeout_ms} ms",
-        f"  - SQL longer than {settings.max_query_length} characters is refused",
+        f"  - queries are cancelled after {deps.statement_timeout_ms} ms",
+        f"  - SQL longer than {policy.max_query_length} characters is refused",
         "  - one statement per call; chained statements are refused",
+        "",
     ]
 
-    is_multi_tenant = bool(settings.platform_database_url.get_secret_value().strip())
-    if is_multi_tenant:
-        lines += [
-            "",
-            "Brandlocus Multi-Tenant Platform Mode: Access permissions (read-only vs. read-write) "
-            "are dynamically governed by your administrator's database connection configuration. "
-            "If your assigned database connection has write access enabled, INSERT, UPDATE, and DELETE "
-            "are accepted via execute_sql, insert_rows, update_rows, and delete_rows. "
-            "CREATE, ALTER and DROP are accepted only if the connection also allows schema "
-            "changes (DDL). If your connection is configured as read-only, write operations "
-            "are safely blocked. Call database_info to see your connection's effective "
-            "permissions (read_only, ddl_enabled, allowed_schemas) before attempting writes.",
-        ]
-    elif settings.read_only:
-        lines += [
-            "",
-            "This server is read-only. INSERT, UPDATE, DELETE and DDL are refused by the "
-            "SQL policy layer and also by PostgreSQL itself, which runs every query in a "
-            "read-only transaction. Do not attempt writes.",
-        ]
+    if policy.read_only:
+        lines.append(
+            "This connection is read-only. INSERT, UPDATE, DELETE and DDL are refused by "
+            "the SQL policy layer and also by PostgreSQL itself, which runs every query in "
+            "a read-only transaction. Do not attempt writes."
+        )
     else:
-        lines += [
-            "",
+        lines.append(
             "Writes are enabled. Prefer insert_rows / update_rows / delete_rows over raw "
             "SQL: they validate identifiers, bind values as parameters, and refuse an "
-            "unscoped UPDATE or DELETE unless all_rows=true is passed on purpose.",
-        ]
+            "unscoped UPDATE or DELETE unless all_rows=true is passed on purpose."
+        )
+        if ddl["enabled"]:
+            alter_forms = cast("list[str]", ddl["alter"])
+            lines += [
+                "",
+                "Schema changes (DDL) are enabled:",
+                f"  - {ddl['create_drop']}",
+                f"  - {ddl['create_drop_schema']}",
+                "  - ALTER, one action per statement, in these forms only:",
+                *(f"      {form}" for form in alter_forms),
+            ]
+        else:
+            lines.append("Schema changes (CREATE, ALTER, DROP) are not enabled.")
+    lines.append(
+        "Never permitted, whatever the connection allows: "
+        + "; ".join(cast("list[str]", ddl["never_permitted"]))
+        + "."
+    )
 
-    # In platform mode ALLOWED_SCHEMAS covers only static-secret callers; a developer's
-    # schemas come from their connection, so naming the server's list would mislead.
-    if settings.allowed_schema_list and not is_multi_tenant:
+    schemas = deps.allowed_schemas
+    lines += [
+        "",
+        (
+            f"Schemas you can use: {summarize_schemas(schemas)}."
+            if schemas
+            else "Every non-system schema is accessible."
+        ),
+        "pg_catalog and information_schema can be queried with SELECT whatever the "
+        "schema list says (PostgreSQL filters them by your privileges); catalogs holding "
+        "credentials or sampled data, such as pg_authid and pg_statistic, cannot.",
+    ]
+
+    if principal is not None:
         lines += [
             "",
-            f"Only these schemas are accessible: {', '.join(settings.allowed_schema_list)}.",
+            "These permissions are set by an administrator and can change while you are "
+            "connected. When they do, the server sends notifications/tools/list_changed; "
+            "database_info always shows what is in force now.",
         ]
 
     lines += [
         "",
         "Errors are returned as JSON with a stable 'error' code (for example "
-        "query_timeout, read_only_violation, undefined_table, dangerous_statement). "
-        "Branch on the code, not the message text.",
+        "query_timeout, read_only_violation, undefined_table, dangerous_statement) and a "
+        "'retryable' flag. Branch on the code, not the message text. retryable=false "
+        "means the identical call will fail the same way: change the request (or ask for "
+        "a permission) rather than resending it, and do not rewrite SQL that the error "
+        "does not blame. retryable=true means the same call may succeed if repeated.",
     ]
     return "\n".join(lines)
+
+
+_TEMP_SCHEMA = re.compile(r"pg_(toast_)?temp_\d+\Z")
+
+
+def summarize_schemas(schemas: tuple[str, ...], *, limit: int = 30) -> str:
+    """A schema list short enough to read: per-session temporary schemas are counted,
+    not listed, and a long list is cut off with a count."""
+    temporary = [s for s in schemas if _TEMP_SCHEMA.match(s)]
+    named = [s for s in schemas if not _TEMP_SCHEMA.match(s)]
+    text = ", ".join(named[:limit])
+    if len(named) > limit:
+        text += f" and {len(named) - limit} more"
+    if temporary:
+        text += f" (plus {len(temporary)} temporary schemas)"
+    return text
 
 
 WRITE_TOOLS: frozenset[str] = frozenset({"insert_rows", "update_rows", "delete_rows"})
 
 
 class DynamicMCPServer(MCPServer[Any]):
-    """MCPServer that dynamically adjusts tools/list based on caller's effective read_only policy."""
+    """MCPServer whose tools/list follows the caller's effective read_only policy."""
 
     def __init__(self, *args: Any, default_read_only: bool = True, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -171,13 +228,12 @@ class DynamicMCPServer(MCPServer[Any]):
         if is_read_only and name in WRITE_TOOLS:
             from mcp.types import CallToolResult, TextContent
 
+            payload = error_payload(
+                ReadOnlyViolationError.code,
+                f"Tool '{name}' is not available: this database connection is read-only.",
+            )
             return CallToolResult(
-                content=[
-                    TextContent(
-                        type="text",
-                        text=f"Tool '{name}' is not available: current database connection is read-only.",
-                    )
-                ],
+                content=[TextContent(type="text", text=json.dumps(payload))],
                 is_error=True,
             )
         return await super().call_tool(name, arguments, context)
@@ -190,6 +246,7 @@ def create_mcp_server(
     db_factory: Callable[[], object] | None = None,
     db_manager: MultiTenantDatabaseManager | None = None,
     audit_logger: PlatformAuditLogger | None = None,
+    subscriptions: SubscriptionBus | None = None,
 ) -> MCPServer:
     """Build the MCP server: lifespan, middleware, and the enabled tools.
 
@@ -199,14 +256,18 @@ def create_mcp_server(
             can see the pool.
         db_factory: Test seam. When given, called instead of ``Database.create`` so a
             fake database can be injected without a live PostgreSQL.
-        db_manager: Optional multi-tenant pool manager for Brandlocus multi-connection routing.
+        db_manager: Optional multi-tenant pool manager for Brandlocus multi-connection
+            routing.
         audit_logger: Optional audit logger for persisting telemetry to Neon.
+        subscriptions: The bus ``tools/list_changed`` events travel on to 2026-07-28
+            clients. Shared with the token verifier, which publishes permission changes.
     """
+    bus = subscriptions if subscriptions is not None else InMemorySubscriptionBus()
     capabilities = enabled_capabilities(settings)
     if db_manager is not None or settings.platform_database_url.get_secret_value().strip():
-        # In Brandlocus multi-tenant platform mode, connections dynamically declare read-only vs read-write.
-        # Register both READ and WRITE capabilities so write tools are available to clients;
-        # individual caller permissions are checked per request by deps.policy and Database.
+        # In platform mode each connection declares read-only or read-write. Register both
+        # READ and WRITE so write tools exist for writable callers; each caller's
+        # permissions are checked per request by deps.policy and Database.
         capabilities = capabilities | frozenset({Capability.WRITE})
 
     deps = ToolDeps.from_settings(settings, capabilities)
@@ -256,13 +317,19 @@ def create_mcp_server(
         name="postgres-mcp",
         title="PostgreSQL MCP Server",
         version=VERSION,
+        # The static-secret text; build_session_policy replaces it per caller.
         instructions=server_instructions(settings),
         lifespan=lifespan,
         default_read_only=settings.read_only,
+        subscriptions=bus,
         # Outermost first. Logging wraps the limiter so a rejected request is still
         # recorded with its timing and outcome.
         middleware=[
             build_request_logger(log_sql=settings.log_sql, audit_logger=audit_logger),
+            build_session_policy(
+                instructions=lambda: server_instructions(settings, deps),
+                subscriptions=bus,
+            ),
             build_concurrency_limiter(settings.max_concurrent_requests),
         ],
     )
@@ -335,6 +402,11 @@ def build_app(
     platform_url = settings.platform_database_url.get_secret_value().strip()
     master_key = settings.encryption_master_key.get_secret_value().strip()
 
+    bus = InMemorySubscriptionBus()
+
+    async def tools_changed(_principal: Principal) -> None:
+        await bus.publish(ToolsListChanged())
+
     if platform_url and master_key:
         db_manager = MultiTenantDatabaseManager(settings)
         static_verifier = StaticSecretVerifier(settings.secrets) if settings.secrets else None
@@ -343,6 +415,7 @@ def build_app(
             encryption_master_key=master_key,
             db_manager=db_manager,
             static_verifier=static_verifier,
+            on_policy_change=tools_changed,
         )
         log.info("brandlocus_multi_tenant_auth_configured")
     else:
@@ -358,6 +431,7 @@ def build_app(
         db_factory=db_factory,
         db_manager=db_manager,
         audit_logger=audit_logger,
+        subscriptions=bus,
     )
 
     app = mcp.streamable_http_app(

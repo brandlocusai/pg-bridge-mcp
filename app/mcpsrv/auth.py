@@ -14,6 +14,7 @@ import inspect
 import json
 import ssl
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -123,12 +124,16 @@ class NeonDatabaseTokenVerifier:
         db_manager: MultiTenantDatabaseManager,
         static_verifier: StaticSecretVerifier | None = None,
         cache_ttl_seconds: float = 2.0,
+        on_policy_change: Callable[[Principal], Awaitable[None]] | None = None,
     ) -> None:
         self._platform_url = platform_database_url
         self._encryption_key = encryption_master_key
         self._db_manager = db_manager
         self._static_verifier = static_verifier
         self._cache_ttl = cache_ttl_seconds
+        # Called when a refresh finds that an administrator changed what a token's
+        # connection allows, so connected clients can be told to re-list their tools.
+        self._on_policy_change = on_policy_change
         self._cache: dict[str, _CachedToken] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._lock = asyncio.Lock()
@@ -293,7 +298,24 @@ class NeonDatabaseTokenVerifier:
         )
 
         async with self._lock:
+            previous = self._cache.get(token_hash)
             self._cache[token_hash] = _CachedToken(principal, db, now)
+
+        if (
+            previous is not None
+            and previous.principal.policy_fingerprint() != principal.policy_fingerprint()
+        ):
+            log.info(
+                "connection_policy_changed",
+                connection_id=principal.connection_id,
+                read_only=principal.read_only,
+                ddl_enabled=principal.ddl_enabled,
+            )
+            if self._on_policy_change is not None:
+                try:
+                    await self._on_policy_change(principal)
+                except Exception as exc:
+                    log.warning("policy_change_notify_failed", error=type(exc).__name__)
 
         return VerificationResult(True, principal=principal, database=db)
 
@@ -470,20 +492,26 @@ def _extract_bearer(scope: Scope) -> tuple[str | None, str | None]:
     return None, "missing_authorization_header"
 
 
+def _header_text(value: object) -> str | None:
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None  # a malformed header names no address
+    return str(value)
+
+
 def _extract_client_ip(scope: Scope) -> str | None:
     for header, value in scope.get("headers", []):
-        if header.lower() == b"x-forwarded-for":
-            try:
-                raw_ip: str = value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else str(value)
-                return str(raw_ip.split(",")[0].strip())
-            except Exception:
-                pass
-        if header.lower() == b"x-real-ip":
-            try:
-                raw_ip = value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else str(value)
-                return str(raw_ip.strip())
-            except Exception:
-                pass
+        name = header.lower()
+        if name == b"x-forwarded-for":
+            text = _header_text(value)
+            if text is not None:
+                return text.split(",")[0].strip()
+        if name == b"x-real-ip":
+            text = _header_text(value)
+            if text is not None:
+                return text.strip()
     client = scope.get("client")
     if client and isinstance(client, (list, tuple)) and len(client) > 0:
         return str(client[0])

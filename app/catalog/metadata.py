@@ -24,8 +24,7 @@ def database_info() -> SqlAndParams:
             d.datcollate                                AS collation,
             d.datctype                                  AS ctype,
             pg_catalog.pg_get_userbyid(d.datdba)        AS owner,
-            pg_catalog.pg_postmaster_start_time()       AS server_started_at,
-            current_setting('transaction_read_only')    AS transaction_read_only
+            pg_catalog.pg_postmaster_start_time()       AS server_started_at
         FROM pg_catalog.pg_database d
         WHERE d.datname = current_database()
     """

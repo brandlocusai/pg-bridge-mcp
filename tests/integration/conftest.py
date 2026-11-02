@@ -82,6 +82,26 @@ def database_url() -> str:
     return url
 
 
+@pytest.fixture(scope="session")
+def pgbouncer_url(database_url: str) -> str:
+    """A PgBouncer in transaction pooling mode in front of the same database.
+
+    Separate from ``TEST_DATABASE_URL`` because most environments have no pooler; the
+    tests that need one skip without it, unless ``REQUIRE_PGBOUNCER=1`` makes that a
+    failure. ``tests/infra/docker-compose.yml`` starts a matching PgBouncer.
+    """
+    url = os.getenv("TEST_PGBOUNCER_URL") or None
+    if url is None:
+        message = (
+            "TEST_PGBOUNCER_URL is not set, so the transaction-pooler tests are skipped. "
+            "Start one with: docker compose -f tests/infra/docker-compose.yml up -d --wait"
+        )
+        if os.getenv("REQUIRE_PGBOUNCER"):
+            pytest.fail(message)
+        pytest.skip(message)
+    return url
+
+
 @pytest.fixture
 async def pg_schema(database_url: str) -> AsyncIterator[str]:
     """Create a uniquely-named schema, load the fixture into it, drop it afterwards.

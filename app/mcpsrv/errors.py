@@ -28,6 +28,11 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import asyncpg
+
+# asyncpg's *client-side* encode error ("invalid input for query argument $1"). Its public
+# name, asyncpg.DataError, belongs to the unrelated server-side SQLSTATE class 22, so the
+# client one is only reachable from the module that defines it.
+from asyncpg.exceptions._base import DataError as ClientDataError
 from mcp.server.mcpserver.exceptions import ToolError
 
 from app.config.logging import get_logger
@@ -139,6 +144,13 @@ _ASYNCPG_MAP: list[tuple[type[BaseException], str, str]] = [
         "The query divided by zero. Guard the divisor, for example with NULLIF.",
     ),
     (
+        # The rest of SQLSTATE class 22 (data exception): bad datetime formats, invalid
+        # regular expressions, and so on. Always a property of the values in the query.
+        asyncpg.DataError,
+        "invalid_value",
+        "A value in the query was invalid for the operation applied to it.",
+    ),
+    (
         asyncpg.SyntaxOrAccessError,
         "invalid_sql",
         "PostgreSQL rejected the statement as invalid.",
@@ -148,6 +160,12 @@ _ASYNCPG_MAP: list[tuple[type[BaseException], str, str]] = [
         "deadlock",
         "A deadlock was detected and this transaction was rolled back. Retrying is "
         "usually safe.",
+    ),
+    (
+        asyncpg.TransactionRollbackError,
+        "serialization_failure",
+        "PostgreSQL rolled the transaction back because it conflicted with a concurrent "
+        "one. Nothing was changed; the same call can be retried as is.",
     ),
     (
         asyncpg.LockNotAvailableError,
@@ -172,10 +190,15 @@ _ASYNCPG_MAP: list[tuple[type[BaseException], str, str]] = [
         "A configured database limit was exceeded, such as temp_file_limit. The query "
         "needs to process less data.",
     ),
+    # Before PostgresConnectionError, which it subclasses: SQLSTATE 08P01 is a
+    # wire-protocol disagreement, not a lost connection. It used to be reported as
+    # "connection lost, retrying may succeed", which sent agents off rewriting valid SQL.
     (
-        asyncpg.InterfaceError,
-        "connection_failure",
-        "The database connection failed while running the query.",
+        asyncpg.ProtocolViolationError,
+        "protocol_error",
+        "The database rejected the request at the wire-protocol level. This is a fault "
+        "in this server or a connection pooler between it and the database, not in your "
+        "SQL: do not rewrite the query. If it persists, report it to an administrator.",
     ),
     (
         asyncpg.PostgresConnectionError,
@@ -183,6 +206,41 @@ _ASYNCPG_MAP: list[tuple[type[BaseException], str, str]] = [
         "The database connection was lost. Retrying may succeed.",
     ),
 ]
+
+# Client-side asyncpg failures. Checked separately because asyncpg's InterfaceError is
+# not a PostgresError, and its subclasses mean different things: a value that cannot be
+# encoded for its parameter is the caller's to fix, a closed connection is transient.
+_INTERFACE_MAP: list[tuple[type[BaseException], str, str]] = [
+    (
+        ClientDataError,
+        "invalid_value",
+        "A value could not be sent as the parameter type PostgreSQL expects. Check the "
+        "value formats against the column types from describe_table.",
+    ),
+    (
+        asyncpg.InterfaceError,
+        "connection_failure",
+        "The database connection failed while running the query. Retrying may succeed.",
+    ),
+]
+
+# Codes for which repeating the identical call can succeed with nothing changed. Every
+# other code is deterministic: the same call fails the same way until something about
+# the request (or the server's configuration) changes. One table rather than a flag per
+# call site, so a new code is non-retryable until someone decides otherwise.
+RETRYABLE_CODES: frozenset[str] = frozenset(
+    {
+        "connection_failure",
+        "pool_saturated",
+        "deadlock",
+        "serialization_failure",
+        "lock_timeout",
+    }
+)
+
+
+def is_retryable(code: str) -> bool:
+    return code in RETRYABLE_CODES
 
 
 class ErrorTranslator:
@@ -199,7 +257,7 @@ class ErrorTranslator:
 
     def to_tool_error(self, exc: BaseException, *, tool: str) -> ToolError:
         code, message, detail = self.classify(exc)
-        payload: dict[str, Any] = {"error": code, "message": message}
+        payload = error_payload(code, message)
         if detail and self._include_detail:
             payload["detail"] = detail
 
@@ -231,6 +289,10 @@ class ErrorTranslator:
 
         if isinstance(exc, asyncpg.PostgresError):
             return self._classify_postgres(exc)
+
+        for exc_type, code, message in _INTERFACE_MAP:
+            if isinstance(exc, exc_type):
+                return code, message, None
 
         if isinstance(exc, ConnectionError | OSError):
             return (
@@ -281,6 +343,11 @@ class ErrorTranslator:
         if not parts:
             return None
         return self._redactor.scrub_text(" | ".join(parts))[:600]
+
+
+def error_payload(code: str, message: str) -> dict[str, Any]:
+    """The JSON body of every error a client sees, so all of them carry ``retryable``."""
+    return {"error": code, "message": message, "retryable": is_retryable(code)}
 
 
 @asynccontextmanager

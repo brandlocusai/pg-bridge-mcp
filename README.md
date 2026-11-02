@@ -73,13 +73,26 @@ from this server's environment. `READ_ONLY`, `ALLOW_DDL`, `ENABLE_DANGEROUS_TOOL
 | Dashboard setting | Server equivalent | Allows |
 |---|---|---|
 | Access Mode: Read & Write | `READ_ONLY=false` | `INSERT` / `UPDATE` / `DELETE`, CRUD tools |
-| Allow schema changes (DDL) | `ALLOW_DDL=true` | `CREATE` / `ALTER` / `DROP`. Needs Read & Write and Dangerous tools. |
+| Allow schema changes (DDL) | `ALLOW_DDL=true` | `CREATE` / `DROP`, and a fixed set of `ALTER` forms ([DDL](#ddl)). Needs Read & Write and Dangerous tools. |
 | Dangerous tools | `ENABLE_DANGEROUS_TOOLS=true` | `analyze_query` (`EXPLAIN ANALYZE`) |
-| Allowed Schemas | `ALLOWED_SCHEMAS` | Schema names only. Permission names are rejected. |
+| Allowed Schemas | `ALLOWED_SCHEMAS` | Schema names only. Permission names are rejected. Also limits which schemas DDL may create or drop. |
 
 Changes reach the MCP server within a couple of seconds, with no restart. An agent can
 call `database_info` to see the permissions in force for its token
-(`server_policy.read_only`, `ddl_enabled`, `allowed_schemas`).
+(`server_policy.read_only`, `ddl_enabled`, `ddl`, `allowed_schemas`).
+
+A client that is already connected learns about the change too:
+
+- The server instructions sent at `initialize` are written for the caller's connection
+  (its name, read-only or read-write, the exact DDL accepted), not for this server's
+  environment.
+- On the client's next request after an administrator changes the connection, the server
+  sends `notifications/tools/list_changed`, so the client re-lists its tools and gains or
+  loses `insert_rows` / `update_rows` / `delete_rows`. Clients on protocol 2026-07-28
+  receive it on their `subscriptions/listen` stream instead.
+
+The instructions themselves cannot be re-sent within a session, so they say that
+permissions can change and that `database_info` is authoritative.
 
 If a connection's Allowed Schemas was saved with a setting name in it (for example
 `public ENABLE_DANGEROUS_TOOLS ALLOW_DDL`), the server ignores the setting names, logs
@@ -181,6 +194,10 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO mcp_readonly
 
 -- Explicitly deny the schema-creation right PUBLIC has by default in PostgreSQL < 15.
 REVOKE CREATE ON SCHEMA public FROM mcp_readonly;
+
+-- The server caps temp-file use per session, and only a superuser may set that cap
+-- unless allowed to (PostgreSQL 15+). Without this the role is refused at connect.
+GRANT SET ON PARAMETER temp_file_limit TO mcp_readonly;
 
 -- Repeat GRANT USAGE / GRANT SELECT for each additional schema you want readable.
 -- Do NOT grant on schemas holding credentials or personal data you don't want an agent
@@ -394,7 +411,7 @@ becomes SQL syntax.
 
 | Tool | Purpose |
 |---|---|
-| `database_info` | Database identity, size, and the server's active safety policy |
+| `database_info` | Database identity and size; the caller's policy in force now (read-only, the exact DDL accepted, allowed schemas, limits); each pool's read-only mode |
 | `postgres_version` | Version as text and as a comparable integer |
 | `list_extensions` | Installed extensions, flagging outdated ones |
 | `list_enum_types` | Enum labels in declaration order |
@@ -432,11 +449,49 @@ Also refused: chained statements (`SELECT 1; DROP TABLE users`), `TRUNCATE`, `CO
 (including `COPY … PROGRAM`), `GRANT`/`REVOKE`, `SET`/`RESET`/`DISCARD` (these could
 switch off the read-only guard), `VACUUM`, `REINDEX`, `ALTER SYSTEM`, `DO`, `CALL`,
 `LISTEN`, `PREPARE`, and `SELECT … FOR UPDATE`. Anything sqlglot **cannot** parse is
-refused — a parser gap must fail closed, not open.
+refused — a parser gap must fail closed, not open. The one exception is the four
+`ALTER TABLE` forms below that sqlglot does not model; they are recognised by an exact
+token grammar that accepts one action and nothing else.
 
 Side-effecting functions are refused separately, because a PostgreSQL read-only
 transaction does *not* block them: `pg_terminate_backend`, `pg_read_file`, `lo_import`,
 `nextval`, `setval`, `dblink_exec`, `pg_sleep` and others.
+
+#### DDL
+
+Schema changes need Read & Write, `ALLOW_DDL` and `ENABLE_DANGEROUS_TOOLS` (or the
+connection's switches). Even then the accepted forms are an allow-list, and
+`database_info` and the server instructions are generated from the same list:
+
+| Accepted | Notes |
+|---|---|
+| `CREATE` / `DROP` of tables, views, indexes, sequences, types | Schema-qualified names must be in `ALLOWED_SCHEMAS` |
+| `CREATE SCHEMA` / `DROP SCHEMA` | Only for a schema already in `ALLOWED_SCHEMAS` (any non-system schema when the list is empty) |
+| `ALTER TABLE … ENABLE` / `DISABLE ROW LEVEL SECURITY` | |
+| `ALTER TABLE … ADD` / `DROP COLUMN`, `ADD` / `DROP CONSTRAINT` | |
+| `ALTER TABLE … ENABLE` / `DISABLE TRIGGER <name>` / `USER` | `ALL` is refused: it includes the triggers that enforce foreign keys |
+| `ALTER TABLE … ALTER COLUMN …`, `RENAME [COLUMN] … TO …`; `ALTER VIEW` / `INDEX … RENAME TO` | |
+
+Never permitted, whatever is enabled: `GRANT`, `REVOKE`, `CREATE`/`ALTER`/`DROP ROLE`,
+`ALTER SYSTEM`, `ALTER DEFAULT PRIVILEGES`, `OWNER TO`, `CREATE`/`DROP DATABASE`, and other
+`ALTER` forms (`SET SCHEMA`, `SET UNLOGGED`, `SET (…)`, `FORCE ROW LEVEL SECURITY`, …).
+One action per `ALTER` statement.
+
+`CREATE SCHEMA` outside the allow-list is refused rather than letting the list grow: a
+schema the connection cannot use is useless to create, and `DROP SCHEMA` outside it would
+delete schemas the agent cannot even read. To work in a new schema, add it to the
+connection's Allowed Schemas first.
+
+#### System catalogs
+
+`pg_catalog` and `information_schema` are readable with `SELECT`, qualified or not and
+whatever `ALLOWED_SCHEMAS` says: they hold metadata, and PostgreSQL filters
+`information_schema` by the role's own privileges. They are never writable. Catalogs that
+hold credentials or copies of user data are refused whether or not the name is qualified:
+`pg_authid`, `pg_shadow`, `pg_statistic`, `pg_statistic_ext_data`, `pg_subscription`,
+`pg_user_mapping(s)`, `pg_largeobject` and the configuration-file views. `pg_toast` stays
+refused. (Earlier versions refused only the *qualified* spelling, so `pg_catalog.pg_class`
+was blocked while `pg_class` — and `pg_authid` — went through.)
 
 **3. PostgreSQL itself.** Every read runs on a pool with
 `default_transaction_read_only=on`, inside a transaction opened `readonly=True`. When
@@ -448,6 +503,8 @@ and requires SQLSTATE `25006`; each read transaction then re-checks
 `transaction_read_only`. If either fails, `/health/ready` goes red rather than the server
 quietly losing the control. (This exists because PgBouncer in transaction mode silently
 drops untracked startup parameters — the guard would otherwise evaporate with no error.)
+`database_info` reports read-only per pool (`pools.read.read_only`,
+`pools.write.read_only`), since a single session value is always the read pool's.
 
 Additionally, user SQL is **never** passed to asyncpg's `execute()`. Its own docstring
 notes it "can execute many SQL commands at once", so `SELECT 1; DROP TABLE users` would
@@ -470,6 +527,11 @@ perfectly legal read that can saturate a production database, so:
 - `idle_in_transaction_session_timeout` reaps a connection a dropped client left behind.
 - `MAX_CONCURRENT_REQUESTS` caps simultaneous tool calls, so one client holding many
   sessions cannot drain the pool.
+
+These are sent as startup parameters. Behind a transaction-mode pooler that is not enough
+(see [PgBouncer](#pgbouncer-and-connection-poolers)), so in that mode every transaction
+also sets them with `set_config(…, true)`; `temp_file_limit` is the exception, because only
+a superuser may set it.
 
 ### Output limits
 
@@ -626,6 +688,29 @@ Tool *arguments* are never logged — they routinely contain SQL, and SQL routin
 contains data. A redaction processor scrubs secret values and sensitive keys from every
 event as a backstop.
 
+`outcome` is the tool call's real result: `success`, `policy_violation` (refused by the
+SQL guard), `timeout` or `error`, with `error_code`. In Brandlocus mode the same outcome,
+error code and row count go to the platform's `mcp_audit_logs`. (A failed tool call
+reaches middleware as a result flagged `isError`, not as an exception; earlier versions
+recorded every refusal and failure as a success with no row count.)
+
+### Errors
+
+Every tool error is a JSON object:
+
+```json
+{"error": "schema_not_allowed", "message": "…what to do instead…", "retryable": false,
+ "detail": "PostgreSQL's own message, when there is one"}
+```
+
+Branch on `error`, never on the message. `retryable` says whether repeating the
+*identical* call can succeed: it is `true` only for `connection_failure`,
+`pool_saturated`, `deadlock`, `serialization_failure` and `lock_timeout`. Everything else
+is deterministic: change the request, or ask an administrator for a permission.
+`protocol_error` (SQLSTATE 08P01) means the server and the database, or a pooler between
+them, disagreed at the wire level; it is never caused by the SQL, so do not rewrite the
+query.
+
 ### Graceful shutdown
 
 On `SIGTERM`: readiness turns red first (so the proxy stops routing here) → uvicorn stops
@@ -652,6 +737,27 @@ be silently dropped. This flag disables the statement cache and moves read-only
 enforcement into each transaction, where it travels with the transaction rather than the
 session.
 
+The resource guards are moved the same way. Even listed in `track_extra_parameters`,
+PgBouncer re-applies a parameter on a backend only if PostgreSQL reports it, and
+`statement_timeout`, `lock_timeout`, `work_mem` and `idle_in_transaction_session_timeout`
+are not reported — so a query behind the pooler used to run with no statement timeout. In
+this mode each transaction sets them with `set_config(…, true)`, in the same round trip
+as the read-only check. PgBouncer still refuses a startup parameter it does not know, so
+list those four in `track_extra_parameters` (or `ignore_startup_parameters`);
+[`tests/infra/pgbouncer/pgbouncer.ini`](tests/infra/pgbouncer/pgbouncer.ini) is a working
+configuration.
+
+With the cache off, every statement is the *unnamed* prepared statement. asyncpg runs its
+own type-introspection query on that same statement the first time a connection meets a
+type it has no codec for (an enum, a domain, an extension type). Results are therefore
+read through a cursor iterator, which re-sends the statement before binding it; an
+`await`ed cursor does not, and that is what produced
+`bind message supplies 0 parameters, but prepared statement "" requires 1` on the first
+such query per connection (and never on a retry).
+
+In Brandlocus mode this flag is server-wide: it applies to every target connection, not
+only to the platform database it is often set for.
+
 The server's startup self-test is what catches this in the first place: without the flag,
 `/health/ready` reports `read_only_guard_unverified` rather than serving traffic with the
 guard missing.
@@ -667,6 +773,8 @@ guard missing.
 | `FATAL: ... must be a plain libpq DSN` | Remove `+asyncpg`/`+psycopg2` from `DATABASE_URL` |
 | `query_timeout` on a legitimate query | Raise `STATEMENT_TIMEOUT_MS` **and** `QUERY_TIMEOUT_SECONDS`, keeping the former lower |
 | Results always truncated | Raise `MAX_RESULT_ROWS`/`MAX_RESULT_BYTES`, or aggregate in SQL |
+| `protocol_error`: `bind message supplies 0 parameters, but prepared statement "" requires 1` | Fixed in this version (see [PgBouncer](#pgbouncer-and-connection-poolers)). If it reappears, a pooler between the server and the database is mixing up statements |
+| Connecting through PgBouncer fails with `unsupported startup parameter` | Add `statement_timeout, lock_timeout, idle_in_transaction_session_timeout, temp_file_limit, work_mem` to PgBouncer's `track_extra_parameters` |
 
 ---
 
@@ -680,28 +788,35 @@ uv run mypy app              # types
 uv run pytest                # unit + security (no database needed)
 ```
 
-Integration tests need PostgreSQL and are skipped unless `TEST_DATABASE_URL` is set:
+Integration tests need PostgreSQL and are skipped unless `TEST_DATABASE_URL` is set. The
+pooler tests also need a PgBouncer in transaction mode, via `TEST_PGBOUNCER_URL`.
+[`tests/infra/docker-compose.yml`](tests/infra/docker-compose.yml) starts both:
 
 ```bash
-docker run -d --rm --name pgmcp-test \
-  -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:18-alpine
+docker compose -f tests/infra/docker-compose.yml up -d --wait
 
-TEST_DATABASE_URL=postgresql://postgres:pw@127.0.0.1:55432/postgres \
-  uv run pytest tests/integration
+TEST_DATABASE_URL=postgresql://postgres:pw@127.0.0.1:15432/postgres \
+TEST_PGBOUNCER_URL=postgresql://postgres:pw@127.0.0.1:16432/postgres \
+  uv run pytest
 
-docker stop pgmcp-test
+docker compose -f tests/infra/docker-compose.yml down -v
 ```
 
-Set `REQUIRE_DB=1` in CI to turn those skips into failures — otherwise a broken CI
-database makes the integration suite silently vanish, which is worse than failing.
+The host ports are overridable (`PGMCP_TEST_PG_PORT`, `PGMCP_TEST_PGBOUNCER_PORT`); Windows
+commonly reserves the 55xxx range. The PgBouncer is deliberately strict: transaction
+mode, no prepared-statement tracking, and two server connections shared by every client.
+
+Set `REQUIRE_DB=1` (and `REQUIRE_PGBOUNCER=1`) in CI to turn those skips into failures —
+otherwise a broken CI database makes the integration suite silently vanish, which is
+worse than failing.
 
 ### Test layout
 
 | Directory | Needs a database? | Covers |
 |---|---|---|
-| `tests/unit` | No | Settings, result serialization, error mapping, tool surface, SDK contract |
-| `tests/security` | No | SQL policy corpus, identifier quoting, auth, secret redaction, HTTP transport |
-| `tests/integration` | Yes | Read-only enforcement, catalog queries, CRUD, timeouts, full MCP protocol |
+| `tests/unit` | No | Settings, result serialization, error mapping and `retryable`, tool surface, SDK contract, per-caller instructions and `tools/list_changed` over HTTP, audit outcomes |
+| `tests/security` | No | SQL policy corpus (including the DDL allow-list and catalog rule), identifier quoting, auth, secret redaction, HTTP transport |
+| `tests/integration` | Yes | Read-only enforcement, catalog queries, CRUD, DDL, timeouts, full MCP protocol, unnamed-statement regression, guards behind PgBouncer |
 
 Around 85% of the suite runs with no database, which is deliberate: the SQL policy and
 result layers are pure, so the entire security corpus runs in under a second.
@@ -734,7 +849,8 @@ app/
   tools/                   the 27 tools, as thin adapters
   mcpsrv/server.py         composition root
   mcpsrv/auth.py           bearer middleware
-  mcpsrv/middleware.py     request logging, concurrency cap
+  mcpsrv/middleware.py     request logging and audit outcome, per-caller instructions
+                           and tools/list_changed, concurrency cap
   mcpsrv/errors.py         the single error boundary
   api/health.py            liveness and readiness
 ```
@@ -768,9 +884,11 @@ Stated plainly, because a security control you misunderstand is worse than one y
 don't have.
 
 - **`ALLOWED_SCHEMAS` is best-effort on raw SQL.** It is enforced exactly on qualified
-  table references, but an unqualified name resolves through `search_path` at execution
-  time, and set-returning functions can produce rows with no attributable schema.
-  Database grants are the authoritative control.
+  table references and on `CREATE`/`DROP SCHEMA`, but an unqualified name resolves
+  through `search_path` at execution time, and set-returning functions can produce rows
+  with no attributable schema. `pg_catalog` and `information_schema` are readable
+  regardless (see [System catalogs](#system-catalogs)). Database grants are the
+  authoritative control.
 - **Server-side cursors bound what we transfer, not what PostgreSQL does.** A query with
   a sort or hash aggregate is fully computed server-side before the first row is
   available. Cursors prevent *our* memory blowing up; they do not make a big query cheap.
@@ -785,6 +903,17 @@ don't have.
   they are not valid JSON.
 - **A shared bearer secret is a single principal.** There is no per-user attribution, and
   every client with the token has identical access.
+- **A connection's own row and byte caps are not enforced yet.** The dashboard stores
+  `max_result_rows` / `max_result_bytes` per connection, but results are capped by this
+  server's `MAX_RESULT_ROWS` / `MAX_RESULT_BYTES`. `database_info` and the instructions
+  report the cap that is actually applied.
+- **A non-superuser role must be allowed to set `temp_file_limit`.** The server sends it
+  at connect time and only superusers may set it, so a least-privilege role (as in the
+  deploy guide) is refused at connect. On PostgreSQL 15+:
+  `GRANT SET ON PARAMETER temp_file_limit TO mcp_readonly;`
+- **The `initialize` instructions are per session.** They are written for the caller's
+  connection when the session starts and cannot be re-sent; a later permission change
+  arrives as `notifications/tools/list_changed`, and `database_info` is always current.
 
 ---
 

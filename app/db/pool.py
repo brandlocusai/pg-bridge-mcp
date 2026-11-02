@@ -39,7 +39,11 @@ import asyncpg
 
 from app.config.logging import get_logger
 from app.config.settings import Settings
-from app.exceptions import DatabaseUnavailableError, ReadOnlyAssertionFailedError
+from app.exceptions import (
+    DatabaseUnavailableError,
+    ReadOnlyAssertionFailedError,
+    ReadOnlyViolationError,
+)
 
 log = get_logger(__name__)
 
@@ -221,16 +225,16 @@ class Database:
         These are the resource guards. Read-only mode stops writes, but it does nothing
         about a cartesian join or ``generate_series(1, 1e12)`` — a read-only query can
         still saturate CPU and fill the temp tablespace on someone's production database.
+
+        Behind a transaction-mode pooler these startup values do not survive: PgBouncer
+        only re-applies parameters the server reports back, and these are not reported,
+        so they are re-applied per transaction too (see ``_enter_transaction``).
         """
         settings = self._settings
-        statement_timeout = self._custom_statement_timeout_ms or settings.statement_timeout_ms
         values = {
             "application_name": "postgres-mcp",
-            "statement_timeout": str(statement_timeout),
-            "lock_timeout": str(settings.lock_timeout_ms),
-            "idle_in_transaction_session_timeout": str(settings.idle_in_transaction_timeout_ms),
+            **self._transaction_guards(),
             "temp_file_limit": str(settings.temp_file_limit_kb),
-            "work_mem": f"{settings.work_mem_kb}kB",
             # Deterministic timestamptz rendering; otherwise output depends on the
             # server's local timezone and results differ between deployments.
             "TimeZone": "UTC",
@@ -238,6 +242,21 @@ class Database:
         if role == "read" and not settings.pgbouncer_transaction_mode:
             values["default_transaction_read_only"] = "on"
         return values
+
+    def _transaction_guards(self) -> dict[str, str]:
+        """The guards any role may set, so they can also be applied per transaction.
+
+        ``temp_file_limit`` is deliberately not here: only a superuser (or a role granted
+        ``SET`` on it) may change it, so it is left to the connection's startup.
+        """
+        settings = self._settings
+        statement_timeout = self._custom_statement_timeout_ms or settings.statement_timeout_ms
+        return {
+            "statement_timeout": str(statement_timeout),
+            "lock_timeout": str(settings.lock_timeout_ms),
+            "idle_in_transaction_session_timeout": str(settings.idle_in_transaction_timeout_ms),
+            "work_mem": f"{settings.work_mem_kb}kB",
+        }
 
     def _ssl_context(self) -> ssl.SSLContext | bool | str | None:
         """Build the TLS configuration.
@@ -420,14 +439,38 @@ class Database:
             ).to_dict()
         return out
 
+    def pool_modes(self) -> dict[str, dict[str, object]]:
+        """Whether each pool can write, and how read-only is enforced on the read pool.
+
+        Reported per pool because a single session-level value is always that of the
+        read pool, which is where catalog queries run: database_info used to show
+        ``transaction_read_only: "on"`` next to ``read_only: false``.
+        """
+        modes: dict[str, dict[str, object]] = {}
+        if self._read_pool is not None:
+            modes["read"] = {
+                "read_only": True,
+                "enforced_by": (
+                    "per_transaction"
+                    if self._settings.pgbouncer_transaction_mode
+                    else "session_default_and_per_transaction"
+                ),
+                "guard_verified": self._read_only_verified,
+            }
+        if self._write_pool is not None:
+            modes["write"] = {"read_only": False}
+        return modes
+
     # --- access -----------------------------------------------------------------------
 
     def _pool(self, *, write: bool) -> asyncpg.Pool:
         pool = self._write_pool if write else self._read_pool
         if pool is None:
             if write and self._read_pool is not None:
-                raise DatabaseUnavailableError(
-                    "this server is in read-only mode, so no write connection exists"
+                # A deterministic refusal, not an outage: reporting it as a connection
+                # failure would mark it retryable.
+                raise ReadOnlyViolationError(
+                    "this database connection is read-only, so no write connection exists"
                 )
             raise DatabaseUnavailableError(
                 self._connect_error or "the database is not currently reachable"
@@ -445,7 +488,7 @@ class Database:
         """
         pool = self._pool(write=False)
         async with pool.acquire() as conn, conn.transaction(readonly=True):
-            await self._assert_read_only(conn)
+            await self._enter_transaction(conn, read_only=True)
             yield conn
 
     @contextlib.asynccontextmanager
@@ -458,7 +501,34 @@ class Database:
         """
         pool = self._pool(write=True)
         async with pool.acquire() as conn, conn.transaction():
+            await self._enter_transaction(conn, read_only=False)
             yield conn
+
+    async def _enter_transaction(self, conn: asyncpg.Connection, *, read_only: bool) -> None:
+        """Make the transaction's guards hold, in at most one round trip.
+
+        On a direct connection the resource guards are already session settings, so only
+        a read transaction needs a check. Behind a transaction-mode pooler they are not:
+        the session the startup parameters went to is not the backend this transaction
+        runs on. So there they are set with ``set_config(..., is_local => true)``, which
+        lasts exactly as long as this transaction, on whichever backend that is. The
+        read-only check rides along in the same statement.
+        """
+        if not self._settings.pgbouncer_transaction_mode:
+            if read_only:
+                await self._assert_read_only(conn)
+            return
+
+        guards = self._transaction_guards()
+        selects = [
+            f"pg_catalog.set_config('{name}', ${index}, true)"
+            for index, name in enumerate(guards, start=1)
+        ]
+        selects.append("pg_catalog.current_setting('transaction_read_only', true)")
+        # Only setting names from _transaction_guards are interpolated; values are bound.
+        row = await conn.fetchrow(f"SELECT {', '.join(selects)}", *guards.values())
+        if read_only:
+            self._check_read_only(row[-1] if row is not None else None)
 
     async def _assert_read_only(self, conn: asyncpg.Connection) -> None:
         """Confirm this transaction really is read-only before running anything in it.
@@ -468,6 +538,10 @@ class Database:
         per query.
         """
         value = await conn.fetchval("SELECT current_setting('transaction_read_only', true)")
+        self._check_read_only(value)
+
+    @staticmethod
+    def _check_read_only(value: object) -> None:
         if value != "on":
             log.error("read_only_assertion_failed", observed=value)
             raise ReadOnlyAssertionFailedError(

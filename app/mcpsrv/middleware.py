@@ -10,13 +10,19 @@ JSON-RPC messages).
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
+from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any
 
 import structlog
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+from mcp.server.subscriptions import SubscriptionBus, ToolsListChanged
 from mcp.shared.exceptions import MCPError
+from mcp.types import ToolListChangedNotification
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
 from app.config.logging import get_logger
 from app.context import current_client_ip, current_principal
@@ -89,12 +95,13 @@ def build_request_logger(
             raise
         else:
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
-            rows = _row_count(result)
+            status, error_code, rows = tool_outcome(result)
             log.info(
                 "mcp_request",
                 duration_ms=duration_ms,
-                outcome="success",
+                outcome=status,
                 row_count=rows,
+                **({"error_code": error_code} if error_code else {}),
             )
             if audit_logger and tool_name:
                 p = current_principal.get()
@@ -105,10 +112,10 @@ def build_request_logger(
                     connection_id=p.connection_id if p else None,
                     tool_name=tool_name,
                     sql_fingerprint=sql_fingerprint,
-                    status="success",
+                    status=status,
                     duration_ms=int(duration_ms),
                     rows_returned=rows,
-                    error_code=None,
+                    error_code=error_code,
                     client_ip=ip,
                 )
             return result
@@ -118,6 +125,99 @@ def build_request_logger(
             )
 
     return request_logger
+
+
+def build_session_policy(
+    *,
+    instructions: Callable[[], str],
+    subscriptions: SubscriptionBus,
+    max_sessions: int = 10_000,
+) -> Any:
+    """Keep what a client is told in step with the caller's live permissions.
+
+    Two jobs, both because an administrator can change a connection while an agent is
+    connected to it:
+
+    * ``initialize`` / ``server/discover`` get instructions built for *this* caller
+      (``instructions`` reads the request's principal), and the handshake advertises
+      ``tools.listChanged``. The SDK otherwise sends one process-wide text, which told a
+      read-write connection it was talking to a read-only server.
+    * When a request in a session arrives with a different policy than that session last
+      saw, ``notifications/tools/list_changed`` goes out before the request is handled, so
+      the client re-lists and picks up (or drops) the write tools. The session id is the
+      key; a 2026-07-28 client with no session is reached through ``subscriptions``
+      instead, which the token verifier also publishes to when it sees the change.
+    """
+    seen: OrderedDict[str, tuple[object, ...]] = OrderedDict()
+
+    def remember(session_id: str, fingerprint: tuple[object, ...]) -> tuple[object, ...] | None:
+        previous = seen.pop(session_id, None)
+        seen[session_id] = fingerprint
+        while len(seen) > max_sessions:
+            seen.popitem(last=False)
+        return previous
+
+    async def session_policy(
+        ctx: ServerRequestContext[Any, Any], call_next: CallNext
+    ) -> HandlerResult:
+        if ctx.method in ("initialize", "server/discover"):
+            result: HandlerResult = _personalise(ctx.method, await call_next(ctx), instructions())
+            return result
+
+        principal = current_principal.get()
+        session_id = _session_id(ctx)
+        if principal is not None and session_id is not None:
+            fingerprint = principal.policy_fingerprint()
+            previous = remember(session_id, fingerprint)
+            # tools/list already answers with the current set, so it needs no notice.
+            if previous is not None and previous != fingerprint and ctx.method != "tools/list":
+                log.info("session_policy_changed", connection_id=principal.connection_id)
+                await _announce_tools_changed(ctx, subscriptions)
+        return await call_next(ctx)
+
+    return session_policy
+
+
+def _personalise(method: str, result: Any, text: str) -> Any:
+    if not isinstance(result, dict):
+        return result
+    personalised = dict(result)
+    personalised["instructions"] = text
+    capabilities = personalised.get("capabilities")
+    if method == "initialize" and isinstance(capabilities, dict):
+        tools = capabilities.get("tools")
+        if isinstance(tools, dict):
+            personalised["capabilities"] = {**capabilities, "tools": {**tools, "listChanged": True}}
+    return personalised
+
+
+def _session_id(ctx: ServerRequestContext[Any, Any]) -> str | None:
+    headers = getattr(ctx.request, "headers", None)
+    if headers is None:
+        return None
+    value = headers.get("mcp-session-id")
+    return str(value) if value else None
+
+
+async def _announce_tools_changed(
+    ctx: ServerRequestContext[Any, Any], subscriptions: SubscriptionBus
+) -> None:
+    """Send tools/list_changed the way this connection's protocol era delivers it.
+
+    Never allowed to fail the request it rides on: a client that cannot receive the
+    notice still gets a correct answer to what it asked, and database_info is current.
+    """
+    try:
+        if ctx.protocol_version in MODERN_PROTOCOL_VERSIONS:
+            await subscriptions.publish(ToolsListChanged())
+        else:
+            # Request-scoped, so it travels on this POST's response stream, which the
+            # client is certainly reading, rather than a GET stream it may not have open.
+            await ctx.session.send_notification(
+                ToolListChangedNotification(), related_request_id=ctx.request_id
+            )
+    except Exception as exc:
+        log.warning("tools_list_changed_not_sent", error=type(exc).__name__)
 
 
 def build_concurrency_limiter(max_concurrent: int) -> Any:
@@ -193,7 +293,7 @@ def _extract_sql_fingerprint(tool_name: str | None, params: Any) -> str | None:
     if tool_name == "execute_sql":
         sql = args.get("sql")
         if sql and isinstance(sql, str):
-            return sql.strip()[:1000]
+            return str(sql).strip()[:1000]
         return "execute_sql"
     elif tool_name in ("read_table", "query_table"):
         table = args.get("table", "table")
@@ -215,12 +315,75 @@ def _extract_sql_fingerprint(tool_name: str | None, params: Any) -> str | None:
     return tool_name
 
 
+# Error codes meaning the server refused the call before it reached the database, which
+# the audit page shows as "Blocked (Policy)".
+_POLICY_CODES = frozenset(
+    {
+        "dangerous_statement",
+        "read_only_violation",
+        "schema_not_allowed",
+        "feature_disabled",
+        "query_too_long",
+        "invalid_sql",
+    }
+)
+_TIMEOUT_CODES = frozenset({"query_timeout", "lock_timeout"})
+
+
+def tool_outcome(result: Any) -> tuple[str, str | None, int | None]:
+    """``(status, error_code, rows)`` for a ``tools/call`` result, for the audit log.
+
+    A failed tool call does not raise out of ``call_next``: the SDK has already turned our
+    ``ToolError`` into a result with ``isError`` set by the time middleware sees it. This
+    used to be recorded as a success with no row count - every refusal and failure in the
+    audit log read "success", and ``rows_returned`` was empty on all but one row ever.
+    """
+    data = _as_wire_dict(result)
+    if data.get("isError"):
+        code = _error_code(data)
+        if code in _POLICY_CODES:
+            return "policy_violation", code, None
+        if code in _TIMEOUT_CODES:
+            return "timeout", code, None
+        return "error", code, None
+    payload = data.get("structuredContent")
+    if isinstance(payload, dict) and set(payload) == {"result"}:
+        payload = payload["result"]  # the SDK's wrapper for non-object return values
+    return "success", None, _row_count(payload if payload is not None else data)
+
+
+def _as_wire_dict(result: Any) -> dict[str, Any]:
+    if isinstance(result, dict):
+        return result
+    dump = getattr(result, "model_dump", None)
+    if callable(dump):
+        dumped = dump(by_alias=True, mode="json", exclude_none=True)
+        if isinstance(dumped, dict):
+            return dumped
+    return {}
+
+
+def _error_code(data: dict[str, Any]) -> str:
+    """The stable ``error`` code from our JSON error body, wherever the SDK put it."""
+    for block in data.get("content") or ():
+        text = block.get("text") if isinstance(block, dict) else None
+        if not isinstance(text, str) or "{" not in text:
+            continue
+        try:
+            body = json.loads(text[text.index("{") :])
+        except ValueError:
+            continue
+        if isinstance(body, dict) and isinstance(body.get("error"), str):
+            return str(body["error"])
+    return "tool_error"
+
+
 def _row_count(result: Any) -> int | None:
     """Best-effort row count for the log line, for §19's ``row_count`` field."""
     if isinstance(result, dict):
         for key in ("row_count", "count", "affected_rows"):
             value = result.get(key)
-            if isinstance(value, int):
+            if isinstance(value, int) and not isinstance(value, bool):
                 return value
         if "rows" in result and isinstance(result["rows"], list):
             return len(result["rows"])

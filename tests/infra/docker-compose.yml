@@ -1,0 +1,43 @@
+# Throwaway databases for the integration suite. Nothing here is used in production.
+#
+#   docker compose -f tests/infra/docker-compose.yml up -d --wait
+#   TEST_DATABASE_URL=postgresql://postgres:pw@127.0.0.1:15432/postgres \
+#   TEST_PGBOUNCER_URL=postgresql://postgres:pw@127.0.0.1:16432/postgres \
+#     uv run pytest tests/integration
+#   docker compose -f tests/infra/docker-compose.yml down -v
+#
+# Host ports are overridable because some machines reserve ranges (Windows/Hyper-V
+# commonly reserves 55xxx, which the older instructions used).
+name: pgmcp-test
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: pw
+    ports:
+      - "127.0.0.1:${PGMCP_TEST_PG_PORT:-15432}:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  # PgBouncer in transaction pooling mode, configured as strictly as poolers get: no
+  # prepared-statement tracking and two server connections shared by every client, so
+  # a backend really is handed from one client to another between transactions.
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p1
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    ports:
+      - "127.0.0.1:${PGMCP_TEST_PGBOUNCER_PORT:-16432}:6432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "6432", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

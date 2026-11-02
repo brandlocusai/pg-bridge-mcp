@@ -15,6 +15,7 @@ import json
 
 import asyncpg
 import pytest
+from asyncpg.exceptions._base import DataError as ClientDataError
 from mcp.server.mcpserver.exceptions import ToolError
 
 from app.exceptions import (
@@ -107,6 +108,82 @@ def test_unmapped_postgres_error_reports_its_sqlstate(translator: ErrorTranslato
     """A SQLSTATE is useful even when we have no specific mapping for the error."""
     error = translator.to_tool_error(asyncpg.PostgresError("odd"), tool="execute_sql")
     assert payload_of(error)["error"] == "database_error"
+
+
+# --- retryable -------------------------------------------------------------------------
+
+REPORTED_BIND_ERROR = (
+    'bind message supplies 0 parameters, but prepared statement "" requires 1'
+)
+
+
+def test_a_protocol_violation_is_not_reported_as_a_lost_connection(
+    translator: ErrorTranslator,
+) -> None:
+    """The production report: SQLSTATE 08P01 reached the agent as "The database connection
+    was lost. Retrying may succeed.", so it rewrote perfectly valid SQL."""
+    body = payload_of(
+        translator.to_tool_error(
+            asyncpg.ProtocolViolationError(REPORTED_BIND_ERROR), tool="execute_sql"
+        )
+    )
+    assert body["error"] == "protocol_error"
+    assert body["retryable"] is False
+    assert "not in your SQL" in str(body["message"])
+    assert "lost" not in str(body["message"])
+
+
+@pytest.mark.parametrize(
+    ("exception", "expected_code", "retryable"),
+    [
+        # Transient: the identical call can succeed with nothing changed.
+        (asyncpg.ConnectionDoesNotExistError("gone"), "connection_failure", True),
+        (asyncpg.ConnectionFailureError("reset"), "connection_failure", True),
+        (asyncpg.TooManyConnectionsError("full"), "connection_failure", True),
+        (asyncpg.InterfaceError("connection is closed"), "connection_failure", True),
+        (ConnectionResetError(), "connection_failure", True),
+        (asyncpg.DeadlockDetectedError("deadlock"), "deadlock", True),
+        (asyncpg.SerializationError("could not serialize"), "serialization_failure", True),
+        (asyncpg.LockNotAvailableError("lock"), "lock_timeout", True),
+        # Deterministic: repeating the call fails the same way.
+        (asyncpg.ProtocolViolationError(REPORTED_BIND_ERROR), "protocol_error", False),
+        (ClientDataError("invalid input for query argument $1"), "invalid_value", False),
+        (asyncpg.InvalidDatetimeFormatError("bad date"), "invalid_value", False),
+        (asyncpg.QueryCanceledError("statement timeout"), "query_timeout", False),
+        (TimeoutError(), "query_timeout", False),
+        (asyncpg.UndefinedTableError("no table"), "undefined_table", False),
+        (asyncpg.InsufficientPrivilegeError("denied"), "permission_denied", False),
+        (asyncpg.PostgresError("odd"), "database_error", False),
+        (SqlPolicyError("refused"), "dangerous_statement", False),
+        (ReadOnlyViolationError("read-only"), "read_only_violation", False),
+        (RuntimeError("bug"), "internal_error", False),
+    ],
+)
+def test_every_error_says_whether_retrying_can_help(
+    translator: ErrorTranslator, exception: BaseException, expected_code: str, retryable: bool
+) -> None:
+    body = payload_of(translator.to_tool_error(exception, tool="execute_sql"))
+    assert body["error"] == expected_code
+    assert body["retryable"] is retryable
+
+
+def test_a_refused_write_tool_on_a_read_only_connection_is_structured() -> None:
+    """The one refusal produced outside the error boundary still carries a code and
+    ``retryable``, so agents can branch on it like every other error."""
+    from app.context import Principal, current_principal
+    from app.mcpsrv.server import DynamicMCPServer
+
+    server = DynamicMCPServer(name="t")
+    token = current_principal.set(Principal(kind="developer_token", read_only=True))
+    try:
+        result = asyncio.run(server.call_tool("insert_rows", {}))
+    finally:
+        current_principal.reset(token)
+
+    body = json.loads(result.content[0].text)
+    assert result.is_error is True
+    assert body["error"] == "read_only_violation"
+    assert body["retryable"] is False
 
 
 # --- no leakage ------------------------------------------------------------------------

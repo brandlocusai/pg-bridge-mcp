@@ -12,6 +12,7 @@ from app.catalog import metadata as catalog_metadata
 from app.context import AppContext, ToolDeps
 from app.db.pool import Database
 from app.mcpsrv.errors import ErrorTranslator, error_boundary
+from app.sql.policy import ddl_summary
 from app.tools._shared import db_of, fetch_dicts, fetch_one, normalize_schema
 
 READ_ONLY_TOOL = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
@@ -28,18 +29,27 @@ async def database_info_impl(db: Database, deps: ToolDeps) -> dict[str, Any]:
     """
     sql, params = catalog_metadata.database_info()
     info = await fetch_one(db, sql, params) or {}
+    principal = deps.principal
+    policy = deps.policy
     info["server_policy"] = {
         "policy_source": (
-            "database_connection" if deps.policy.platform_managed else "server_environment"
+            "database_connection" if policy.platform_managed else "server_environment"
         ),
+        **({"connection": principal.connection_slug} if principal is not None else {}),
         "read_only": deps.read_only,
         "ddl_enabled": deps.ddl_enabled,
-        "max_result_rows": deps.settings.max_result_rows,
+        # The same allow-list the SQL guard enforces, so what an agent reads here and what
+        # the server accepts cannot disagree.
+        "ddl": ddl_summary(policy),
+        # What is enforced, which is the server's cap (see the README's Known limits).
+        "max_result_rows": deps.limits.max_rows,
         "statement_timeout_ms": deps.statement_timeout_ms,
         "allowed_schemas": list(deps.allowed_schemas) or "all non-system schemas",
         "dangerous_tools_enabled": deps.dangerous_tools_enabled,
     }
-    info["pools"] = db.stats()
+    stats = db.stats()
+    modes = db.pool_modes()
+    info["pools"] = {name: {**modes.get(name, {}), **counters} for name, counters in stats.items()}
     return info
 
 
