@@ -31,6 +31,7 @@ import asyncio
 import contextlib
 import json
 import ssl
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Literal
@@ -57,6 +58,8 @@ SQLSTATE_INSUFFICIENT_PRIVILEGE = "42501"
 PoolRole = Literal["read", "write"]
 
 _RETRY_DELAYS = (0.5, 1.0, 2.0, 5.0, 10.0)
+# Retrying continues every 10 s, but an unchanged failure is logged at most this often.
+_REPEAT_LOG_SECONDS = 300.0
 
 
 @dataclass(frozen=True)
@@ -142,12 +145,14 @@ class Database:
             await db._open()
         except Exception as exc:
             db._connect_error = _describe_connect_error(exc)
+            error = _connect_error_text(exc)
             log.warning(
                 "database_connect_failed_will_retry",
                 reason=db._connect_error,
+                error=error,
                 detail="server is starting anyway; /health/ready will report not-ready",
             )
-            db._connect_task = asyncio.create_task(db._retry_forever())
+            db._connect_task = asyncio.create_task(db._retry_forever(logged=error))
         return db
 
     async def _open(self) -> None:
@@ -361,7 +366,7 @@ class Database:
         """
         return self._closing
 
-    async def _retry_forever(self) -> None:
+    async def _retry_forever(self, *, logged: str | None = None) -> None:
         """Reconnect in the background until it works, or the server shuts down.
 
         `while True` with explicit checks rather than `while not self._closing`: the flag
@@ -369,8 +374,15 @@ class Database:
         condition would let a type checker narrow it to False and treat the post-await
         re-check as dead code. The re-check is the important one — it is what stops this
         task reopening a pool during shutdown.
+
+        A failure is logged when its error differs from the last one logged (``logged``
+        is the one the caller already reported), otherwise at most every
+        ``_REPEAT_LOG_SECONDS``: a database that stays down for a day should not write
+        8,640 identical warnings.
         """
         delay_index = 0
+        failures = 0
+        logged_at = time.monotonic()
         while True:
             if self._stopping():
                 return
@@ -384,7 +396,18 @@ class Database:
             except Exception as exc:
                 self._connect_error = _describe_connect_error(exc)
                 delay_index += 1
-                log.warning("database_reconnect_failed", reason=self._connect_error)
+                failures += 1
+                error = _connect_error_text(exc)
+                now = time.monotonic()
+                if error != logged or now - logged_at >= _REPEAT_LOG_SECONDS:
+                    log.warning(
+                        "database_reconnect_failed",
+                        reason=self._connect_error,
+                        error=error,
+                        failed_attempts=failures,
+                        next_repeat_log_after_seconds=int(_REPEAT_LOG_SECONDS),
+                    )
+                    logged, logged_at = error, now
 
     async def close(self, timeout: float = 10.0) -> None:  # noqa: ASYNC109
         """Close the pools, bounded by ``timeout``.
@@ -619,6 +642,19 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
             decoder=json.loads,
             schema="pg_catalog",
         )
+
+
+def _connect_error_text(exc: BaseException) -> str:
+    """The failure as the database or the OS stated it, for the private log only.
+
+    PostgreSQL's own message is what names the cause of a refused login - for SQLSTATE
+    28000, ``no pg_hba.conf entry for host ...`` or ``role ... does not exist`` - which a
+    SQLSTATE alone cannot. It may name a host, user or database, so it never reaches
+    ``/health/ready`` (see ``_describe_connect_error``); the log redactor still scrubs
+    secrets and DSNs from it.
+    """
+    text = f"{type(exc).__name__}: {exc}".strip()
+    return text if len(text) <= 500 else text[:500] + "..."
 
 
 def _describe_connect_error(exc: BaseException) -> str:

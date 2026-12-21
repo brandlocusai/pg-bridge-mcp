@@ -879,6 +879,17 @@ process working?"; readiness answers "should traffic come here?".
 `/health/ready` reason codes: `starting`, `draining`, `database_unreachable`,
 `read_only_guard_unverified`.
 
+Readiness checks the startup pool, opened from `DATABASE_URL` (in multi-tenant mode,
+`PLATFORM_DATABASE_URL` when `DATABASE_URL` is unset). Developer tokens use their own
+per-connection pools, so in multi-tenant mode `/health/ready` can report
+`database_unreachable` while token requests still work. A startup pool that cannot connect
+is retried every 10 s. Its failure is logged as `database_connect_failed_will_retry` and
+`database_reconnect_failed`, with `error` carrying the database's own message (for
+SQLSTATE 28000, for example `no pg_hba.conf entry for host …` or `role … does not exist`).
+An unchanged failure is repeated at most every 5 minutes. If the fallback is a Neon
+`-pooler` URL, set `PGBOUNCER_TRANSACTION_MODE=true`: `docker-compose.yml` passes `false`
+by default, which turns off the automatic pooler detection.
+
 ### Logging
 
 JSON to stdout, one line per MCP request:
