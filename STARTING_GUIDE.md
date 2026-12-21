@@ -181,6 +181,8 @@ Enter your Super Admin email and password.
    - **Allow schema changes (DDL)** and **Dangerous tools**: off by default.
    - **Allow reviewed migrations**: off by default. Lets agents propose migration files for
      you to approve on the **Migrations** page (see below). Needs Read & Write.
+   - **Skip admin approval**: off by default. With reviewed migrations on, agents apply
+     their migrations without waiting for you; they still appear on the **Migrations** page.
    - **Statement Timeout (ms)** and **Max Result Rows**: per-query limits.
    - **Max per-call timeout (ms)**: how long a single write may ask to run. Leave blank to
      allow no more than the statement timeout.
@@ -358,6 +360,12 @@ database and rolls it back, and stores it for review. Nothing changes until you 
 
 GRANT/REVOKE, role, system, default-privilege and ownership changes are refused even in an
 approved migration.
+
+To let agents apply migrations without your approval on a connection, turn on **Skip admin
+approval** as well. `propose_migration` still checks and dry-runs each file, then stores it
+already approved, and the agent applies it straight away. It shows on the Migrations page
+as approved with the note *Auto-approved*; you can still reject it there until it is
+applied. Leave it off on databases where you want to read every migration first.
 
 ---
 

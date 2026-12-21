@@ -190,6 +190,8 @@ class NeonDatabaseTokenVerifier:
                   (to_jsonb(c) ->> 'max_statement_timeout_ms')::int
                     as conn_max_statement_timeout_ms,
                   (to_jsonb(c) ->> 'allow_migrations')::boolean as conn_allow_migrations,
+                  (to_jsonb(c) ->> 'auto_approve_migrations')::boolean
+                    as conn_auto_approve_migrations,
                   CASE WHEN jsonb_typeof(to_jsonb(c) -> 'api_exposed_schemas') = 'array'
                        THEN ARRAY(SELECT jsonb_array_elements_text(
                                 to_jsonb(c) -> 'api_exposed_schemas'))
@@ -302,6 +304,7 @@ class NeonDatabaseTokenVerifier:
                 _row_value(row, "conn_api_exposed_schemas") or ()
             )[0],
             allow_migrations=bool(_row_value(row, "conn_allow_migrations")),
+            auto_approve_migrations=bool(_row_value(row, "conn_auto_approve_migrations")),
         )
 
         async with self._lock:

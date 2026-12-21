@@ -79,6 +79,7 @@ from this server's environment. `READ_ONLY`, `ALLOW_DDL`, `ENABLE_DANGEROUS_TOOL
 | Max per-call timeout (ms) | `MAX_STATEMENT_TIMEOUT_MS` | The most a write call's `statement_timeout_ms` may ask for. Blank: no more than Statement Timeout. |
 | API-exposed schemas | `API_EXPOSED_SCHEMAS` | Schemas an HTTP API (Supabase/PostgREST) serves; tables created there get row level security. Blank: detect. |
 | Allow reviewed migrations | *(platform only)* | `propose_migration` / `apply_migration` / `list_migrations`: migration files an admin approves on the Migrations page ([Reviewed migrations](#reviewed-migrations)). Needs Read & Write. |
+| Skip admin approval | *(platform only)* | With **Allow reviewed migrations** on: each proposed migration is approved at once, so the agent applies it with no admin step ([Skipping admin approval](#skipping-admin-approval)). Off by default. |
 
 Changes reach the MCP server within a couple of seconds, with no restart. An agent can
 call `database_info` to see the permissions in force for its token
@@ -427,7 +428,7 @@ See [Safe writes](#safe-writes) for how they behave.
 
 | Tool | Purpose |
 |---|---|
-| `propose_migration` | Submit a migration file. Checked, dry-run against the database, stored for an administrator's review |
+| `propose_migration` | Submit a migration file. Checked, dry-run against the database, stored for an administrator's review, or approved at once where the connection skips review |
 | `apply_migration` | Run an approved migration exactly as approved, in one transaction |
 | `list_migrations` | This connection's migrations and their review status |
 
@@ -562,7 +563,8 @@ counts, batches, and the backup name; `sql_fingerprint` starts with `DRY RUN:` o
 
 The SQL guard refuses what it cannot analyse: function bodies, policies, `DO` blocks,
 extensions — what real migration files are made of. Reviewed migrations are the one path
-for those, and the control is a person. Brandlocus mode only; per connection, behind the
+for those, and the control is a person, unless the connection
+[skips admin approval](#skipping-admin-approval). Brandlocus mode only; per connection, behind the
 **Allow reviewed migrations** switch (which needs Read & Write).
 
 1. **Propose.** `propose_migration(name, sql)` splits the file into statements with a
@@ -607,6 +609,17 @@ SECURITY`.
 
 Applied migrations are not written to a migration tool's own history (for example
 Supabase's `supabase_migrations.schema_migrations`); keep the file in your repository too.
+
+### Skipping admin approval
+
+A connection with **Skip admin approval** on (it needs **Allow reviewed migrations**, so
+Read & Write too) leaves out step 2. `propose_migration` still checks the floor and
+dry-runs the file, then stores it as `approved`, bound to the hash of its own text, with
+no reviewer and the note *Auto-approved: this connection skips admin review*. Its
+response says so, and the agent calls `apply_migration` straight away. Apply is
+unchanged: once, in one transaction, re-checked, recorded. The migration still appears on
+the Migrations page, where an admin can reject it until it is applied. Migrations
+proposed before the switch was turned on stay pending until approved.
 
 ---
 
@@ -1127,7 +1140,8 @@ don't have.
   reported, not copied.
 - **A reviewed migration's bodies are checked by a person, not the server.** The floor
   holds for every top-level statement, but code inside functions and `DO` blocks is
-  flagged, not refused. A migration interrupted after its database commit but before the
+  flagged, not refused. With **Skip admin approval** on, no one reads it before it runs.
+  A migration interrupted after its database commit but before the
   platform records it shows as `applying`; check the database before re-proposing.
 - **Row level security on new tables covers tables only.** A view or materialized view in
   an API-exposed schema gets a warning, not a fix. Policies are not created: with RLS on

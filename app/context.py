@@ -49,11 +49,18 @@ class Principal:
     """Schemas the administrator says an HTTP API serves; empty means detect them."""
     allow_migrations: bool = False
     """The connection's "Allow reviewed migrations" switch."""
+    auto_approve_migrations: bool = False
+    """The connection's "Skip admin approval" switch for migrations."""
 
     @property
     def migrations_enabled(self) -> bool:
         """Reviewed migrations need a writable connection as well as their own switch."""
         return self.allow_migrations and not self.read_only
+
+    @property
+    def migrations_auto_approved(self) -> bool:
+        """A proposed migration is approved at once, with no administrator review."""
+        return self.migrations_enabled and self.auto_approve_migrations
 
     @property
     def ddl_enabled(self) -> bool:
@@ -76,6 +83,7 @@ class Principal:
             self.max_statement_timeout_ms,
             self.api_exposed_schemas,
             self.migrations_enabled,
+            self.migrations_auto_approved,
         )
 
 

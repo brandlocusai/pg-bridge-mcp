@@ -163,6 +163,11 @@ def server_instructions(settings: Settings, deps: ToolDeps | None = None) -> str
                 "approved, in one transaction. GRANT/REVOKE, roles, ALTER SYSTEM, default "
                 "privileges, ownership, COPY and transaction control are refused even there.",
             ]
+            if principal.migrations_auto_approved:
+                lines.append(
+                    "  - This connection skips admin review: propose_migration approves the "
+                    "file at once. Check its dry run, then call apply_migration right away."
+                )
         if ddl["enabled"]:
             alter_forms = cast("list[str]", ddl["alter"])
             lines += [

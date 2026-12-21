@@ -11,6 +11,10 @@ blocks, extensions - reaches a database, so it is gated three ways:
 * ``apply_migration`` runs only a migration an administrator approved in the dashboard,
   only if its stored text still has the approved hash, once.
 
+A connection with "Skip admin approval" on drops the human step: ``propose_migration``
+still checks and dry-runs the file, then stores it approved, so the agent can apply it
+straight away. The floor, the dry run, the hash binding and apply-once all still hold.
+
 Only Brandlocus developer tokens can use them: the review happens in the control plane,
 per connection, so there is nothing to bind an approval to for a static secret.
 """
@@ -97,8 +101,21 @@ async def propose_migration_impl(
         statement_count=len(plan.statements),
         warnings=list(plan.warnings),
         dry_run=report,
+        auto_approve=principal.migrations_auto_approved,
     )
     migration_id = stored["id"]
+    if stored["status"] == "approved":
+        next_step = (
+            f"This connection skips admin review, so migration {migration_id} is already "
+            "approved. Check the dry run above, then call "
+            f"apply_migration(migration_id='{migration_id}'). Nothing has been applied."
+        )
+    else:
+        next_step = (
+            f"An administrator must review and approve migration {migration_id} in the "
+            "Brandlocus dashboard (Migrations). Then call "
+            f"apply_migration(migration_id='{migration_id}'). Nothing has been applied."
+        )
     return {
         "migration": {
             "id": migration_id,
@@ -109,11 +126,7 @@ async def propose_migration_impl(
         },
         "warnings": list(plan.warnings),
         "dry_run": report["statements"],
-        "next": (
-            f"An administrator must review and approve migration {migration_id} in the "
-            "Brandlocus dashboard (Migrations). Then call "
-            f"apply_migration(migration_id='{migration_id}'). Nothing has been applied."
-        ),
+        "next": next_step,
     }
 
 
@@ -200,9 +213,10 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
     @mcp.tool(
         name="propose_migration",
         description=(
-            "Submit a migration file (functions, policies, DO blocks allowed) for an "
-            "administrator's review. It is checked, dry-run against the database and "
-            "stored; nothing is applied until approved and apply_migration is called."
+            "Submit a migration file (functions, policies, DO blocks allowed). It is "
+            "checked, dry-run against the database and stored for an administrator's "
+            "review, or approved at once where the connection skips review. Nothing is "
+            "applied until apply_migration is called."
         ),
         annotations=PROPOSE_TOOL,
     )
@@ -225,8 +239,9 @@ def register(mcp: MCPServer, deps: ToolDeps, translator: ErrorTranslator) -> Non
     @mcp.tool(
         name="apply_migration",
         description=(
-            "Apply a migration an administrator approved, exactly as approved, in one "
-            "transaction. Refused while pending, after rejection, or if already applied."
+            "Apply an approved migration (by an administrator, or automatically where the "
+            "connection skips review), exactly as approved, in one transaction. Refused "
+            "while pending, after rejection, or if already applied."
         ),
         annotations=APPLY_TOOL,
     )

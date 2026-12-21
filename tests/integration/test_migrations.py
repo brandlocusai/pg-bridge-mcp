@@ -192,6 +192,35 @@ async def test_an_approved_migration_applies_once_exactly_as_approved(env: Env) 
     assert "already been applied" in excinfo.value.message
 
 
+async def test_a_connection_that_skips_review_approves_at_proposal(env: Env) -> None:
+    import dataclasses
+
+    s = env.schema
+    auto = dataclasses.replace(env.principal, auto_approve_migrations=True)
+    with acting_as(auto):
+        proposed = await propose_migration_impl(
+            env.db, env.deps, env.store, name="digest", sql=_migration(s)
+        )
+        mid = proposed["migration"]["id"]
+        assert proposed["migration"]["status"] == "approved"
+        assert "skips admin review" in proposed["next"]
+        # The dry run still ran and still changed nothing.
+        assert proposed["dry_run"]
+        assert not await _exists(env, f"{s}.order_digest")
+        # Bound to its own text, with no reviewer, as the dashboard shows it.
+        auto_approved = await env.sql(
+            "SELECT approved_sha256 = sql_sha256 AND reviewed_by IS NULL "
+            "AND reviewed_at IS NOT NULL AND review_note LIKE 'Auto-approved%' "
+            f"FROM {env.table} WHERE id = $1",
+            uuid.UUID(mid),
+        )
+        assert auto_approved is True
+
+        applied = await apply_migration_impl(env.db, env.deps, env.store, migration_id=mid)
+    assert applied["migration"]["status"] == "applied"
+    assert await _exists(env, f"{s}.order_digest")
+
+
 async def test_text_changed_after_approval_is_never_run(env: Env) -> None:
     s = env.schema
     proposed = await propose_migration_impl(

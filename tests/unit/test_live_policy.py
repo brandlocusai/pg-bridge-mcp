@@ -331,6 +331,19 @@ def test_switching_migrations_on_counts_as_a_policy_change() -> None:
     assert before.policy_fingerprint() != after.policy_fingerprint()
 
 
+def test_skipping_admin_approval_needs_migrations_on_and_is_told_to_the_agent() -> None:
+    """The switch does nothing alone, and changes the instructions where it applies."""
+    reviewed = _principal(read_only=False, allow_migrations=True)
+    auto = dataclasses.replace(reviewed, auto_approve_migrations=True)
+    assert auto.migrations_auto_approved
+    assert reviewed.policy_fingerprint() != auto.policy_fingerprint()
+    assert not dataclasses.replace(auto, allow_migrations=False).migrations_auto_approved
+    assert not dataclasses.replace(auto, read_only=True).migrations_auto_approved
+
+    assert "skips admin review" not in _instructions_for(reviewed, read_only=False)
+    assert "skips admin review" in _instructions_for(auto, read_only=False)
+
+
 def test_standalone_servers_have_no_migration_tools() -> None:
     """Nothing to review in without the control plane."""
     import asyncio
