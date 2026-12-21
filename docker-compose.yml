@@ -85,7 +85,8 @@ services:
     ports:
       # Behind Dockploy you can drop this entirely and let the proxy reach the container
       # over the Docker network, which keeps the port off the host.
-      - "${MCP_PORT:-8000}:8000"
+      # Host port 8002 -> container port 8000 (the app always listens on 8000 inside).
+      - "8002:8000"
 
     healthcheck:
       # /health, not /health/ready: this probe decides whether to restart the container,

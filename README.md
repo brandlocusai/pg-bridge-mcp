@@ -138,10 +138,10 @@ docker compose up --build -d
 Then:
 
 ```bash
-curl localhost:8000/health
+curl localhost:8002/health
 # {"status":"healthy","name":"postgres-mcp","version":"1.0.0",...}
 
-curl localhost:8000/health/ready
+curl localhost:8002/health/ready
 # {"status":"ready",...,"read_only_guard_verified":true,"pools":{...}}
 ```
 
@@ -149,7 +149,7 @@ curl localhost:8000/health/ready
 write against your database at startup and PostgreSQL refused it. That is the read-only
 guarantee proven against *your* deployment, not asserted.
 
-The MCP endpoint is at `http://localhost:8000/mcp`. See
+The MCP endpoint is at `http://localhost:8002/mcp`. See
 [Connecting an MCP client](#connecting-an-mcp-client).
 
 ### No Docker?
